@@ -5,7 +5,6 @@ use std::collections::{BTreeMap, BTreeSet};
 
 const UNSUPPORTED_BLOCKS: &[&str] = &[
     "effect",
-    "adapter",
     "function",
     "job",
     "deployment",
@@ -373,6 +372,7 @@ impl<'a> Checker<'a> {
                 "entity",
                 "extension",
                 "action",
+                "adapter",
                 "workflow",
                 "screen",
                 "runtime",
@@ -421,15 +421,39 @@ impl<'a> Checker<'a> {
         actions.sort_by(|a, b| a.name.cmp(&b.name));
         let action_blocks: BTreeSet<&str> =
             top.blocks("action").map(|b| b.name.name.as_str()).collect();
+        let mut adapters: Vec<Adapter> = top
+            .blocks("adapter")
+            .filter_map(|b| self.adapter(b))
+            .collect();
+        adapters.sort_by(|a, b| a.name.cmp(&b.name));
+        let adapter_blocks: BTreeSet<&str> = top
+            .blocks("adapter")
+            .map(|b| b.name.name.as_str())
+            .collect();
         let mut workflows: Vec<Workflow> = top
             .blocks("workflow")
-            .filter_map(|b| self.workflow(b, &actions, &action_blocks, &entities, &extensions))
+            .filter_map(|b| {
+                self.workflow(
+                    b,
+                    &actions,
+                    &action_blocks,
+                    &entities,
+                    &extensions,
+                    (&adapters, &adapter_blocks),
+                )
+            })
             .collect();
         workflows.sort_by(|a, b| a.name.cmp(&b.name));
         self.workflow_cycles(&workflows);
         for w in &workflows {
             if let Some(a) = actions.iter_mut().find(|a| a.name == w.on) {
                 a.contract.effects.push(format!("starts:{}", w.name));
+                for (_, adapter, op) in w.sends() {
+                    a.contract.effects.push(format!(
+                        "sends:{adapter}.{op} via={} delivery=at_least_once",
+                        w.name
+                    ));
+                }
             }
         }
         let mut screens = Vec::new();
@@ -463,6 +487,7 @@ impl<'a> Checker<'a> {
             entities,
             extensions,
             actions,
+            adapters,
             workflows,
             screens,
             runtime: runtime?,
@@ -836,6 +861,137 @@ impl<'a> Checker<'a> {
             returns: returns.into(),
             source: format!("extensions/{name}.rs"),
             sha256: String::new(),
+        })
+    }
+
+    fn adapter(&mut self, b: &'a Block) -> Option<Adapter> {
+        let name = b.name.name.as_str();
+        let id = self.id(&["adapter", name]);
+        let s = self.scope(
+            id.clone(),
+            b.span,
+            &b.entries,
+            &["base_url", "secret", "timeout_ms"],
+            &["operation"],
+            false,
+        );
+        let mut ok = true;
+        let base_url = match self.string(&s, "base_url", true) {
+            Some((url, span)) => match issuer_problem(url) {
+                Some(why) => {
+                    self.err("E_VALUE", format!("base_url {why}"), span, &id);
+                    None
+                }
+                None => Some(url.trim_end_matches('/').to_string()),
+            },
+            None => None,
+        };
+        let secret = match s.props.get("secret") {
+            None => None,
+            Some(_) => match self.symbol(&s, "secret") {
+                Some((n, _))
+                    if n.bytes().next().is_some_and(|c| c.is_ascii_lowercase())
+                        && n.bytes()
+                            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_') =>
+                {
+                    Some(format!("NARI_SECRET_{}", n.to_ascii_uppercase()))
+                }
+                Some((_, span)) => {
+                    self.err(
+                        "E_VALUE",
+                        "secret must be a lowercase name such as billing_token",
+                        span,
+                        &id,
+                    );
+                    ok = false;
+                    None
+                }
+                None => {
+                    ok = false;
+                    None
+                }
+            },
+        };
+        let timeout_ms = match s.props.get("timeout_ms") {
+            Some(_) => self.int(&s, "timeout_ms", 100, 30_000),
+            None => Some(5_000),
+        };
+        let mut operations = Vec::new();
+        for ob in s.blocks("operation") {
+            let oname = ob.name.name.as_str();
+            let oid = format!("{id}/operation/{oname}");
+            let os = self.scope(
+                oid.clone(),
+                ob.span,
+                &ob.entries,
+                &["method", "path"],
+                &["input"],
+                false,
+            );
+            let method = self.one_of(&os, "method", &["post", "put", "patch"], &["get", "delete"]);
+            let path = match self.string(&os, "path", true) {
+                Some((p, span))
+                    if !p.starts_with('/')
+                        || p.len() > 200
+                        || !p.bytes().all(|c| c.is_ascii_graphic())
+                        || p.contains(['?', '#', '%', '\\'])
+                        || p.contains("..")
+                        || p.contains("//") =>
+                {
+                    self.err(
+                        "E_VALUE",
+                        "path must start with '/' and be a plain ASCII path of at most 200 characters, without query, fragment, escapes or '..'",
+                        span,
+                        &oid,
+                    );
+                    None
+                }
+                other => other.map(|(p, _)| p.to_string()),
+            };
+            let mut inputs = Vec::new();
+            for ib in os.blocks("input") {
+                let iname = ib.name.name.as_str();
+                let iid = format!("{oid}/input/{iname}");
+                let is = self.scope(iid.clone(), ib.span, &ib.entries, &["type"], &[], false);
+                match self.one_of(&is, "type", BASE_TYPES, LATER_TYPES) {
+                    Some(ty) => inputs.push(Param {
+                        id: iid,
+                        name: iname.into(),
+                        ty: ty.into(),
+                    }),
+                    None => ok = false,
+                }
+            }
+            inputs.sort_by(|a, b| a.name.cmp(&b.name));
+            match (method, path) {
+                (Some(method), Some(path)) => operations.push(Operation {
+                    id: oid,
+                    name: oname.into(),
+                    method: method.to_ascii_uppercase(),
+                    path,
+                    inputs,
+                }),
+                _ => ok = false,
+            }
+        }
+        if s.blocks("operation").next().is_none() {
+            self.err(
+                "E_MISSING_BLOCK",
+                "an adapter needs at least one operation",
+                b.name.span,
+                &id,
+            );
+            ok = false;
+        }
+        operations.sort_by(|a, b| a.name.cmp(&b.name));
+        let (base_url, timeout_ms) = (base_url?, timeout_ms?);
+        ok.then(|| Adapter {
+            id,
+            name: name.into(),
+            base_url,
+            secret,
+            timeout_ms: timeout_ms as u64,
+            operations,
         })
     }
 
@@ -1718,6 +1874,7 @@ impl<'a> Checker<'a> {
         action_blocks: &BTreeSet<&str>,
         entities: &[Entity],
         extensions: &[Extension],
+        (adapters, adapter_blocks): (&[Adapter], &BTreeSet<&str>),
     ) -> Option<Workflow> {
         let name = b.name.name.as_str();
         let id = self.id(&["workflow", name]);
@@ -1753,53 +1910,107 @@ impl<'a> Checker<'a> {
                 sid.clone(),
                 sb.span,
                 &sb.entries,
-                &["wait_seconds", "run", "arguments"],
+                &["wait_seconds", "run", "adapter", "operation", "arguments"],
                 &[],
                 false,
             );
-            let kind = match (
-                ss.props.contains_key("wait_seconds"),
-                ss.props.contains_key("run"),
-            ) {
-                (true, false) => {
-                    if let Some(p) = ss.props.get("arguments") {
-                        self.err(
-                            "E_UNKNOWN_PROPERTY",
-                            "'arguments' belongs to a step that runs an action",
-                            p.key.span,
-                            &sid,
-                        );
-                        None
-                    } else {
-                        self.int(&ss, "wait_seconds", 1, MAX_WAIT_SECONDS)
-                            .map(|seconds| StepKind::Wait { seconds })
-                    }
+            let does: Vec<&str> = ["wait_seconds", "run", "adapter"]
+                .into_iter()
+                .filter(|k| ss.props.contains_key(k))
+                .collect();
+            let stray: Vec<&str> = match does.as_slice() {
+                ["wait_seconds"] => vec!["arguments", "operation"],
+                ["run"] => vec!["operation"],
+                _ => Vec::new(),
+            };
+            let mut clean = true;
+            for key in stray {
+                if let Some(p) = ss.props.get(key) {
+                    self.err(
+                        "E_UNKNOWN_PROPERTY",
+                        format!("'{key}' does not belong to a step that uses {}", does[0]),
+                        p.key.span,
+                        &sid,
+                    );
+                    clean = false;
                 }
-                (false, true) => {
+            }
+            let kind = match does.as_slice() {
+                _ if !clean => None,
+                ["wait_seconds"] => self
+                    .int(&ss, "wait_seconds", 1, MAX_WAIT_SECONDS)
+                    .map(|seconds| StepKind::Wait { seconds }),
+                ["run"] => {
                     let target = self.resolve_action(&ss, "run", &mutating, actions, action_blocks);
                     match (target, event) {
-                        (Some(target), Some(event)) => self
-                            .step_arguments(&ss, target, event, extensions)
-                            .map(|arguments| StepKind::Run {
-                                action: target.name.clone(),
-                                arguments,
-                            }),
+                        (Some(target), Some(event)) => {
+                            let inputs: Vec<(&str, &'static str)> = target
+                                .inputs
+                                .iter()
+                                .map(|i| (i.name.as_str(), i.ty.base()))
+                                .collect();
+                            let label = format!("action '{}'", target.name);
+                            self.step_arguments(&ss, &label, &inputs, event, extensions)
+                                .map(|arguments| StepKind::Run {
+                                    action: target.name.clone(),
+                                    arguments,
+                                })
+                        }
                         _ => None,
                     }
                 }
-                (true, true) => {
+                ["adapter"] => {
+                    let found = self.symbol(&ss, "adapter").and_then(|(n, span)| {
+                        let found = adapters.iter().find(|a| a.name == n);
+                        if found.is_none() && !adapter_blocks.contains(n) {
+                            self.err("E_UNRESOLVED", format!("unknown adapter '{n}'"), span, &sid);
+                        }
+                        found
+                    });
+                    let op = self.symbol(&ss, "operation").and_then(|(n, span)| {
+                        let a = found?;
+                        let op = a.operation(n);
+                        if op.is_none() {
+                            self.err(
+                                "E_UNRESOLVED",
+                                format!("adapter '{}' has no operation '{n}'", a.name),
+                                span,
+                                &sid,
+                            );
+                        }
+                        op
+                    });
+                    match (found, op, event) {
+                        (Some(a), Some(op), Some(event)) => {
+                            let inputs: Vec<(&str, &'static str)> = op
+                                .inputs
+                                .iter()
+                                .map(|i| (i.name.as_str(), base_name(&i.ty)))
+                                .collect();
+                            let label = format!("operation '{}.{}'", a.name, op.name);
+                            self.step_arguments(&ss, &label, &inputs, event, extensions)
+                                .map(|arguments| StepKind::Send {
+                                    adapter: a.name.clone(),
+                                    operation: op.name.clone(),
+                                    arguments,
+                                })
+                        }
+                        _ => None,
+                    }
+                }
+                [] => {
                     self.err(
-                        "E_STEP",
-                        "a step either waits or runs an action, not both",
+                        "E_MISSING_PROPERTY",
+                        "a step needs wait_seconds, run or adapter",
                         sb.name.span,
                         &sid,
                     );
                     None
                 }
-                (false, false) => {
+                _ => {
                     self.err(
-                        "E_MISSING_PROPERTY",
-                        "a step needs wait_seconds or run",
+                        "E_STEP",
+                        "a step does exactly one thing: wait_seconds, run or adapter",
                         sb.name.span,
                         &sid,
                     );
@@ -1843,7 +2054,8 @@ impl<'a> Checker<'a> {
     fn step_arguments(
         &mut self,
         s: &Scope<'a>,
-        target: &Action,
+        target: &str,
+        inputs: &[(&str, &'static str)],
         event: &Entity,
         extensions: &[Extension],
     ) -> Option<Vec<StepArgument>> {
@@ -1861,29 +2073,27 @@ impl<'a> Checker<'a> {
         let mut ok = true;
         let mut out = Vec::new();
         for (key, val) in members {
-            let Some(input) = target.input(&key.name) else {
+            let Some(&(input, want)) = inputs.iter().find(|(n, _)| *n == key.name) else {
                 self.err(
                     "E_UNRESOLVED",
-                    format!("action '{}' has no input '{}'", target.name, key.name),
+                    format!("{target} has no input '{}'", key.name),
                     key.span,
                     &s.id,
                 );
                 ok = false;
                 continue;
             };
-            let want = input.ty.base();
             let hint = (want == "UUID").then_some("UUID");
             match self.expr(s, val, &env, hint, &mut BTreeSet::new()) {
                 Some((expr, ty)) if ty == want => out.push(StepArgument {
-                    input: input.name.clone(),
+                    input: input.into(),
                     expr,
                 }),
                 Some((_, ty)) => {
                     self.err(
                         "E_TYPE",
                         format!(
-                            "argument is {ty} but input '{}' of '{}' is {want} (no implicit casts)",
-                            input.name, target.name
+                            "argument is {ty} but input '{input}' of {target} is {want} (no implicit casts)"
                         ),
                         val.span,
                         &s.id,
@@ -1893,11 +2103,11 @@ impl<'a> Checker<'a> {
                 None => ok = false,
             }
         }
-        for i in &target.inputs {
-            if !members.iter().any(|(k, _)| k.name == i.name) {
+        for (i, _) in inputs {
+            if !members.iter().any(|(k, _)| k.name == *i) {
                 self.err(
                     "E_MISSING_ARGUMENT",
-                    format!("step must pass input '{}' of '{}'", i.name, target.name),
+                    format!("step must pass input '{i}' of {target}"),
                     v.span,
                     &s.id,
                 );
@@ -2667,6 +2877,14 @@ pub fn build_graph(app: &App) -> Graph {
         }
     }
     let action_id = |name: &str| format!("{}/action/{name}", app.name);
+    for a in &app.adapters {
+        node(&a.id, "adapter");
+        edge(&a.id, "compiled_into", &backend);
+        for op in &a.operations {
+            node(&op.id, "operation");
+            edge(&a.id, "has_operation", &op.id);
+        }
+    }
     for w in &app.workflows {
         node(&w.id, "workflow");
         edge(&w.id, "compiled_into", &backend);
@@ -2678,16 +2896,22 @@ pub fn build_graph(app: &App) -> Graph {
         for step in &w.steps {
             node(&step.id, "step");
             edge(&w.id, "has_step", &step.id);
-            let StepKind::Run { action, arguments } = &step.kind else {
-                continue;
+            let target = match &step.kind {
+                StepKind::Wait { .. } => continue,
+                StepKind::Run { action, .. } => {
+                    edge(&step.id, "runs", &action_id(action));
+                    action_id(action)
+                }
+                StepKind::Send {
+                    adapter, operation, ..
+                } => {
+                    let op = format!("{}/adapter/{adapter}/operation/{operation}", app.name);
+                    edge(&step.id, "sends", &op);
+                    op
+                }
             };
-            edge(&step.id, "runs", &action_id(action));
-            for arg in arguments {
-                edge(
-                    &step.id,
-                    "binds",
-                    &format!("{}/input/{}", action_id(action), arg.input),
-                );
+            for arg in step.kind.arguments() {
+                edge(&step.id, "binds", &format!("{target}/input/{}", arg.input));
                 for f in arg.expr.record_fields() {
                     edge(&step.id, "reads_field", &format!("{event}/field/{f}"));
                 }

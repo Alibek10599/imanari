@@ -67,6 +67,12 @@ fn flatten(c: &Compiled) -> BTreeMap<String, (String, Json)> {
             put(&r.id, "rule", ir::to_json(r));
         }
     }
+    for a in &app.adapters {
+        put(&a.id, "adapter", strip(ir::to_json(a), &["operations"]));
+        for op in &a.operations {
+            put(&op.id, "operation", ir::to_json(op));
+        }
+    }
     for w in &app.workflows {
         put(&w.id, "workflow", strip(ir::to_json(w), &["steps"]));
         for step in &w.steps {
@@ -103,6 +109,7 @@ fn category(kind: &str, key: &str) -> Option<&'static str> {
         ("extension", "isolation") => "trust",
         ("extension", "inputs" | "returns") => "input/output",
         ("extension", "sha256" | "source") => "behavior",
+        ("adapter" | "operation", _) => "external effects",
         ("workflow", "") => "capability",
         ("workflow" | "step", _) => "behavior",
         ("entity", "") => "data migration",
@@ -146,7 +153,9 @@ fn affected(graphs: &[&Graph], start: &str) -> Vec<String> {
         "contains",
         "starts",
         "runs",
+        "sends",
         "has_step",
+        "has_operation",
     ];
     let mut seen: BTreeSet<String> = BTreeSet::new();
     let mut frontier = vec![start.to_string()];
@@ -254,6 +263,9 @@ pub fn diff(base: &Compiled, cur: &Compiled) -> Json {
                             _ => "changed in both directions",
                         };
                         detail = format!("{detail} ({verdict})");
+                    }
+                    if k == "base_url" {
+                        detail = format!("{detail} (egress destination changed)");
                     }
                     if k == "version" && kind == "workflow" {
                         detail = format!(

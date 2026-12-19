@@ -745,6 +745,15 @@ fn status(p: &Project) -> CmdResult {
             n["running"], n["done"], n["failed"]
         ));
     }
+    for (name, by) in s["metrics"]["adapters"].as_object().into_iter().flatten() {
+        let counts: Vec<String> = by
+            .as_object()
+            .into_iter()
+            .flatten()
+            .map(|(k, n)| format!("{k}: {n}"))
+            .collect();
+        human.push_str(&format!("\n  adapter {name}: {}", counts.join(", ")));
+    }
     if let Some(n) = w["running_other_versions"].as_u64().filter(|n| *n > 0) {
         human.push_str(&format!(
             "\n  workflow instances from other versions waiting: {n}"

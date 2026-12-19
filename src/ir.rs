@@ -20,6 +20,8 @@ pub struct App {
     pub extensions: Vec<Extension>,
     pub actions: Vec<Action>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub adapters: Vec<Adapter>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub workflows: Vec<Workflow>,
     pub screens: Vec<Screen>,
     pub runtime: Runtime,
@@ -196,6 +198,41 @@ pub enum StepKind {
         action: String,
         arguments: Vec<StepArgument>,
     },
+    Send {
+        adapter: String,
+        operation: String,
+        arguments: Vec<StepArgument>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Adapter {
+    pub id: String,
+    pub name: String,
+    pub base_url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub secret: Option<String>,
+    pub timeout_ms: u64,
+    pub operations: Vec<Operation>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Operation {
+    pub id: String,
+    pub name: String,
+    pub method: String,
+    pub path: String,
+    pub inputs: Vec<Param>,
+}
+
+impl Adapter {
+    pub fn operation(&self, name: &str) -> Option<&Operation> {
+        self.operations.iter().find(|o| o.name == name)
+    }
+
+    pub fn url_env(&self) -> String {
+        format!("NARI_ADAPTER_{}_URL", self.name.to_uppercase())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -204,17 +241,37 @@ pub struct StepArgument {
     pub expr: Expr,
 }
 
+impl StepKind {
+    pub fn arguments(&self) -> &[StepArgument] {
+        match self {
+            StepKind::Run { arguments, .. } | StepKind::Send { arguments, .. } => arguments,
+            StepKind::Wait { .. } => &[],
+        }
+    }
+}
+
 impl Workflow {
     pub fn runs(&self) -> impl Iterator<Item = (&Step, &str, &[StepArgument])> {
         self.steps.iter().filter_map(|s| match &s.kind {
             StepKind::Run { action, arguments } => Some((s, action.as_str(), arguments.as_slice())),
-            StepKind::Wait { .. } => None,
+            _ => None,
+        })
+    }
+
+    pub fn sends(&self) -> impl Iterator<Item = (&Step, &str, &str)> {
+        self.steps.iter().filter_map(|s| match &s.kind {
+            StepKind::Send {
+                adapter, operation, ..
+            } => Some((s, adapter.as_str(), operation.as_str())),
+            _ => None,
         })
     }
 
     pub fn calls(&self) -> BTreeSet<String> {
-        self.runs()
-            .flat_map(|(_, _, args)| args.iter().flat_map(|a| a.expr.calls()))
+        self.steps
+            .iter()
+            .flat_map(|s| s.kind.arguments())
+            .flat_map(|a| a.expr.calls())
             .collect()
     }
 
@@ -504,6 +561,10 @@ impl App {
 
     pub fn extension(&self, name: &str) -> Option<&Extension> {
         self.extensions.iter().find(|x| x.name == name)
+    }
+
+    pub fn adapter(&self, name: &str) -> Option<&Adapter> {
+        self.adapters.iter().find(|a| a.name == name)
     }
 
     pub fn started_by<'a>(&'a self, action: &'a str) -> impl Iterator<Item = &'a Workflow> {

@@ -535,6 +535,9 @@ pub fn plan(p: &Project, c: &Compiled, o: &PlanOptions) -> Result<Json, Fail> {
     if let Some(var) = &o.oidc_secret_env {
         secrets["NARI_OIDC_CLIENT_SECRET"] = json!(format!("env:{var}"));
     }
+    for var in c.app.adapters.iter().filter_map(|a| a.secret.as_ref()) {
+        secrets[var] = json!(format!("env:{var}"));
+    }
     let mut env = json!({ "NARI_PORT": port.to_string() });
     if let Some(u) = &public_url {
         env["NARI_PUBLIC_URL"] = json!(u);
@@ -610,6 +613,12 @@ pub fn plan(p: &Project, c: &Compiled, o: &PlanOptions) -> Result<Json, Fail> {
             },
         },
         "connectivity": target,
+        "egress": c.app.adapters.iter().map(|a| json!({
+            "adapter": a.name,
+            "url": a.base_url,
+            "operations": a.operations.iter().map(|op| format!("{} {}", op.method, op.path)).collect::<Vec<_>>(),
+            "delivery": "at least once, Idempotency-Key per workflow step",
+        })).collect::<Vec<_>>(),
         "database": database,
         "artifact": artifact,
         "resources": resources,
