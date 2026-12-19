@@ -1,4 +1,5 @@
 use crate::diag::{Diagnostic, Span};
+use serde::Serialize;
 
 pub const MAX_SOURCE: usize = 1_048_576;
 pub const MAX_DEPTH: usize = 64;
@@ -57,6 +58,87 @@ pub enum ValueKind {
     Reference(Vec<Ident>),
     Array(Vec<Value>),
     Object(Vec<(Ident, Value)>),
+    Unary(UnaryOp, Box<Value>),
+    Binary(BinaryOp, Box<Value>, Box<Value>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UnaryOp {
+    Not,
+    Neg,
+}
+
+impl UnaryOp {
+    pub fn symbol(self) -> &'static str {
+        match self {
+            UnaryOp::Not => "!",
+            UnaryOp::Neg => "-",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BinaryOp {
+    Or,
+    And,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    Add,
+    Sub,
+    Mul,
+}
+
+impl BinaryOp {
+    const ALL: [BinaryOp; 11] = [
+        BinaryOp::Or,
+        BinaryOp::And,
+        BinaryOp::Eq,
+        BinaryOp::Ne,
+        BinaryOp::Le,
+        BinaryOp::Ge,
+        BinaryOp::Lt,
+        BinaryOp::Gt,
+        BinaryOp::Add,
+        BinaryOp::Sub,
+        BinaryOp::Mul,
+    ];
+
+    pub fn symbol(self) -> &'static str {
+        match self {
+            BinaryOp::Or => "||",
+            BinaryOp::And => "&&",
+            BinaryOp::Eq => "==",
+            BinaryOp::Ne => "!=",
+            BinaryOp::Lt => "<",
+            BinaryOp::Le => "<=",
+            BinaryOp::Gt => ">",
+            BinaryOp::Ge => ">=",
+            BinaryOp::Add => "+",
+            BinaryOp::Sub => "-",
+            BinaryOp::Mul => "*",
+        }
+    }
+
+    pub fn precedence(self) -> u8 {
+        match self {
+            BinaryOp::Or => 1,
+            BinaryOp::And => 2,
+            BinaryOp::Eq
+            | BinaryOp::Ne
+            | BinaryOp::Lt
+            | BinaryOp::Le
+            | BinaryOp::Gt
+            | BinaryOp::Ge => 3,
+            BinaryOp::Add | BinaryOp::Sub => 4,
+            BinaryOp::Mul => 5,
+        }
+    }
 }
 
 impl ValueKind {
@@ -69,6 +151,7 @@ impl ValueKind {
             ValueKind::Reference(_) => "reference",
             ValueKind::Array(_) => "array",
             ValueKind::Object(_) => "object",
+            ValueKind::Unary(..) | ValueKind::Binary(..) => "expression",
         }
     }
 }
@@ -380,6 +463,45 @@ impl Parser<'_> {
     }
 
     fn value(&mut self, depth: usize) -> PResult<Value> {
+        self.binary(depth, 1)
+    }
+
+    fn binary_op(&self) -> Option<BinaryOp> {
+        BinaryOp::ALL
+            .into_iter()
+            .find(|op| self.src[self.pos..].starts_with(op.symbol()))
+    }
+
+    fn binary(&mut self, depth: usize, min: u8) -> PResult<Value> {
+        let mut left = self.primary(depth)?;
+        let mut level = depth;
+        loop {
+            let (end, comments) = (self.pos, self.comments.len());
+            self.skip_trivia()?;
+            let Some(op) = self.binary_op().filter(|op| op.precedence() >= min) else {
+                self.pos = end;
+                self.comments.truncate(comments);
+                return Ok(left);
+            };
+            level += 1;
+            if level > MAX_DEPTH {
+                return Err(self.err(
+                    "E_LIMIT_DEPTH",
+                    format!("nesting depth exceeds {MAX_DEPTH}"),
+                    self.pos,
+                ));
+            }
+            self.pos += op.symbol().len();
+            let right = self.binary(level, op.precedence() + 1)?;
+            let span = Span::new(left.span.start, right.span.end);
+            left = Value {
+                kind: ValueKind::Binary(op, Box::new(left), Box::new(right)),
+                span,
+            };
+        }
+    }
+
+    fn primary(&mut self, depth: usize) -> PResult<Value> {
         self.skip_trivia()?;
         let start = self.pos;
         if depth > MAX_DEPTH {
@@ -435,6 +557,26 @@ impl Parser<'_> {
                     path.push(self.name_here()?);
                 }
                 ValueKind::Reference(path)
+            }
+            Some('(') => {
+                self.pos += 1;
+                let inner = self.value(depth + 1)?;
+                self.expect(')')?;
+                inner.kind
+            }
+            Some('!') => {
+                self.pos += 1;
+                ValueKind::Unary(UnaryOp::Not, Box::new(self.primary(depth + 1)?))
+            }
+            Some('-') if !self.src[self.pos + 1..].starts_with(|c: char| c.is_ascii_digit()) => {
+                self.pos += 1;
+                match self.primary(depth + 1)? {
+                    Value {
+                        kind: ValueKind::Integer(n),
+                        ..
+                    } => ValueKind::Integer(-n),
+                    arg => ValueKind::Unary(UnaryOp::Neg, Box::new(arg)),
+                }
             }
             Some(c) if c == '-' || c.is_ascii_digit() => ValueKind::Integer(self.integer()?),
             Some(c) if c.is_ascii_alphabetic() || c == '_' => {

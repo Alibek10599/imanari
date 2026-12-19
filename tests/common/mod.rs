@@ -40,6 +40,30 @@ pub fn write_project(name: &str, src: &str) -> Project {
     Project::locate(Some(dir)).unwrap()
 }
 
+pub fn example(name: &str) -> Built {
+    let from = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("examples")
+        .join(name);
+    let dir = scratch(name);
+    let file = format!("{name}.nr");
+    let src = std::fs::read_to_string(from.join(&file)).unwrap();
+    std::fs::write(dir.join(&file), &src).unwrap();
+    std::fs::create_dir_all(dir.join("acceptance")).unwrap();
+    for entry in std::fs::read_dir(from.join("acceptance")).unwrap() {
+        let p = entry.unwrap().path();
+        std::fs::copy(&p, dir.join("acceptance").join(p.file_name().unwrap())).unwrap();
+    }
+    let project = Project::locate(Some(dir)).unwrap();
+    let (compiled, _) = imanari::compile(&src, &project.file_name).expect("example compiles");
+    let built = imanari::pipeline::build_in(&project, &compiled, Path::new(SHARED_TARGET))
+        .unwrap_or_else(|(_, d)| panic!("build failed: {d:#?}"));
+    Built {
+        project,
+        binary: built.binary,
+        compiled,
+    }
+}
+
 pub fn build(name: &str, src: &str) -> Built {
     let project = write_project(name, src);
     let (compiled, _) = imanari::compile(src, &project.file_name).expect("source compiles");

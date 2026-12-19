@@ -52,13 +52,16 @@ fn flatten(c: &Compiled) -> BTreeMap<String, (String, Json)> {
         put(
             &a.id,
             "action",
-            strip(ir::to_json(a), &["inputs", "set", "contract"]),
+            strip(ir::to_json(a), &["inputs", "set", "rules", "contract"]),
         );
         for i in &a.inputs {
             put(&i.id, "input", ir::to_json(i));
         }
         for s in &a.set {
             put(&s.id, "assignment", ir::to_json(s));
+        }
+        for r in &a.rules {
+            put(&r.id, "rule", ir::to_json(r));
         }
     }
     for s in &app.screens {
@@ -86,7 +89,7 @@ fn category(kind: &str, key: &str) -> Option<&'static str> {
         ("action", "kind" | "entity") => "capability",
         ("action", "id_input" | "revision_input") => "input/output",
         ("input", _) => "input/output",
-        ("assignment", _) => "behavior",
+        ("assignment" | "rule", _) => "behavior",
         ("entity", "") => "data migration",
         ("entity", "owner_field") => "access",
         ("field", "" | "type") => "data migration",
@@ -115,6 +118,8 @@ fn affected(graphs: &[&Graph], start: &str) -> Vec<String> {
         "scoped_by",
         "has_input",
         "has_assignment",
+        "has_rule",
+        "reads_field",
         "has_field",
         "owned_by",
         "assigns",

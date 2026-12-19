@@ -1,4 +1,7 @@
-use crate::ir::{self, Action, ActionKind, App, Binding, Compiled, Entity, Field, Literal, Type};
+use crate::ir::{
+    self, Action, ActionKind, App, Binding, Compiled, Entity, Expr, Field, Literal, Type,
+};
+use crate::syntax::{BinaryOp, UnaryOp};
 use imanari_runtime as rt;
 use serde_json::{Value as Json, json};
 use std::collections::BTreeMap;
@@ -146,6 +149,84 @@ fn input_bind(i: &ir::Input, var: &str) -> String {
     }
 }
 
+type Vars<'a> = BTreeMap<&'a str, String>;
+
+fn expr_base(e: &Expr, a: &Action, ent: &Entity) -> &'static str {
+    match e {
+        Expr::Literal { value } => match value {
+            Literal::Text(_) => "Text",
+            Literal::Uuid(_) => "UUID",
+            Literal::Bool(_) => "Bool",
+            Literal::Int(_) => "Int",
+        },
+        Expr::Input { input } => a.input(input).expect("validated input").ty.base(),
+        Expr::Record { field } => ent.any_field(field).expect("validated field").ty.base(),
+        Expr::Unary { op, .. } => match op {
+            UnaryOp::Not => "Bool",
+            UnaryOp::Neg => "Int",
+        },
+        Expr::Binary { op, .. } => match arithmetic(*op) {
+            Some(_) => "Int",
+            None => "Bool",
+        },
+    }
+}
+
+fn arithmetic(op: BinaryOp) -> Option<&'static str> {
+    match op {
+        BinaryOp::Add => Some("int_add"),
+        BinaryOp::Sub => Some("int_sub"),
+        BinaryOp::Mul => Some("int_mul"),
+        _ => None,
+    }
+}
+
+fn operand_rs(e: &Expr, a: &Action, ent: &Entity, vars: &Vars) -> String {
+    let code = expr_rs(e, a, ent, vars);
+    match e {
+        Expr::Binary { op, .. } if arithmetic(*op).is_none() => format!("({code})"),
+        _ => code,
+    }
+}
+
+fn expr_rs(e: &Expr, a: &Action, ent: &Entity, vars: &Vars) -> String {
+    let text = matches!(expr_base(e, a, ent), "Text" | "UUID");
+    match e {
+        Expr::Literal { value } => match value {
+            Literal::Text(s) | Literal::Uuid(s) => rs(s),
+            Literal::Bool(b) => b.to_string(),
+            Literal::Int(n) => format!("{n}i64"),
+        },
+        Expr::Input { input } if text => format!("{}.as_str()", vars[input.as_str()]),
+        Expr::Input { input } => vars[input.as_str()].clone(),
+        Expr::Record { field } => {
+            let reader = match expr_base(e, a, ent) {
+                "Int" => "rec_int",
+                "Bool" => "rec_bool",
+                _ => "rec_text",
+            };
+            format!("rt::{reader}(&rec, {})?", rs(field))
+        }
+        Expr::Unary { op, arg } => match op {
+            UnaryOp::Not => format!("!{}", operand_rs(arg, a, ent, vars)),
+            UnaryOp::Neg => format!("rt::int_neg({})?", expr_rs(arg, a, ent, vars)),
+        },
+        Expr::Binary { op, left, right } => match arithmetic(*op) {
+            Some(f) => format!(
+                "rt::{f}({}, {})?",
+                expr_rs(left, a, ent, vars),
+                expr_rs(right, a, ent, vars)
+            ),
+            None => format!(
+                "{} {} {}",
+                operand_rs(left, a, ent, vars),
+                op.symbol(),
+                operand_rs(right, a, ent, vars)
+            ),
+        },
+    }
+}
+
 fn cols_const(e: &mut Emitter, idx: usize, ent: &Entity) {
     let cols: Vec<String> = columns(ent)
         .iter()
@@ -178,7 +259,7 @@ fn args(binds: &[String]) -> String {
 fn action_fn(e: &mut Emitter, idx: usize, app: &App, a: &Action, ent_idx: usize) {
     let ent = app.action_entity(a);
     let cols = column_list(ent);
-    let vars: BTreeMap<&str, String> = a
+    let vars: Vars = a
         .inputs
         .iter()
         .enumerate()
@@ -264,6 +345,96 @@ fn action_fn(e: &mut Emitter, idx: usize, app: &App, a: &Action, ent_idx: usize)
     e.line(3, "rt::Begin::Replay(data) => return Ok(data),");
     e.line(3, "rt::Begin::Fresh(tx) => tx,");
     e.line(2, "};");
+    let exists = format!(
+        "SELECT {} FROM {} WHERE {} = $1 AND {} = $2",
+        q("revision"),
+        table(ent),
+        q("id"),
+        q(&ent.owner_field)
+    );
+    let miss = |e: &mut Emitter| {
+        let id_var = &vars[a.id_input.as_deref().expect("validated id input")];
+        let rev_var = &vars[a
+            .revision_input
+            .as_deref()
+            .expect("validated revision input")];
+        e.line(
+            3,
+            &format!(
+                "return Err(ctx.update_miss(tx, {}, &{id_var}, {rev_var}).await);",
+                rs(&exists)
+            ),
+        );
+    };
+    if a.loads_record() {
+        let id_var = &vars[a.id_input.as_deref().expect("validated id input")];
+        let rev_var = &vars[a
+            .revision_input
+            .as_deref()
+            .expect("validated revision input")];
+        let load = format!(
+            "SELECT {cols} FROM {} WHERE {} = $1 AND {} = $2",
+            table(ent),
+            q("id"),
+            q(&ent.owner_field)
+        );
+        e.line(2, "let rec = tx");
+        e.line(3, ".conn()");
+        e.line(3, &format!(".fetch_optional({},", rs(&load)));
+        e.line(
+            4,
+            &format!(
+                "{}, COLS_{ent_idx})",
+                args(&[format!("{id_var}.clone()"), "ctx.actor()".into()])
+            ),
+        );
+        e.line(3, ".await?;");
+        e.line(
+            2,
+            &format!("let Some(rec) = rec.filter(|r| r[\"revision\"] == {rev_var}) else {{"),
+        );
+        miss(e);
+        e.line(2, "};");
+    }
+    for r in &a.rules {
+        let failed = match &r.check {
+            Expr::Unary {
+                op: UnaryOp::Not,
+                arg,
+            } => expr_rs(arg, a, ent, &vars),
+            Expr::Binary { .. } => format!("!({})", expr_rs(&r.check, a, ent, &vars)),
+            other => format!("!{}", expr_rs(other, a, ent, &vars)),
+        };
+        e.line(2, &format!("if {failed} {{"));
+        e.line(
+            3,
+            &format!(
+                "return Err(ctx.reject(tx, rt::ApiError::rule({}, {})).await);",
+                rs(&r.name),
+                rs(&r.message)
+            ),
+        );
+        e.line(2, "}");
+    }
+    for s in &a.set {
+        if let (
+            Binding::Expr { expr },
+            Some(Type::Text {
+                min_length,
+                max_length,
+            }),
+        ) = (&s.binding, ent.field(&s.field).map(|f| &f.ty))
+        {
+            e.line(
+                2,
+                &format!(
+                    "rt::check_text({}, {}, {min_length}, {max_length})?;",
+                    rs(&s.field),
+                    expr_rs(expr, a, ent, &vars)
+                ),
+            );
+        }
+    }
     let bind_for = |b: &Binding| -> String {
         match b {
             Binding::Input { input } => input_bind(
@@ -272,6 +443,13 @@ fn action_fn(e: &mut Emitter, idx: usize, app: &App, a: &Action, ent_idx: usize)
             ),
             Binding::ActorId => "ctx.actor()".into(),
             Binding::Literal { value } => literal_bind(value),
+            Binding::Expr { expr } => {
+                let code = expr_rs(expr, a, ent, &vars);
+                match expr_base(expr, a, ent) {
+                    "Bool" => format!("i64::from({code})"),
+                    _ => code,
+                }
+            }
         }
     };
     if a.kind == ActionKind::Insert {
@@ -331,21 +509,8 @@ fn action_fn(e: &mut Emitter, idx: usize, app: &App, a: &Action, ent_idx: usize)
         e.line(3, &format!(".fetch_optional({},", rs(&sql)));
         e.line(4, &format!("{}, COLS_{ent_idx})", args(&binds)));
         e.line(3, ".await?;");
-        let exists = format!(
-            "SELECT {} FROM {} WHERE {} = $1 AND {} = $2",
-            q("revision"),
-            table(ent),
-            q("id"),
-            q(&ent.owner_field)
-        );
         e.line(2, "let Some(data) = row else {");
-        e.line(
-            3,
-            &format!(
-                "return Err(ctx.update_miss(tx, {}, &{id_var}, {rev_var}).await);",
-                rs(&exists)
-            ),
-        );
+        miss(e);
         e.line(2, "};");
     }
     e.line(2, "ctx.commit_mutation(tx, data).await");

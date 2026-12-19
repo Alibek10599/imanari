@@ -176,7 +176,7 @@ The suites build generated apps into `target/nari-apps` and run real HTTP agains
 | `src/supervisor.rs` | Supervisor, control DB, restart budget, reconciliation, and incidents |
 | `src/repair.rs`, `src/sandbox.rs` | Repair state machine, fixture proposer, Seatbelt sandbox, and precedents |
 | `src/bench.rs`, `bench/baseline/` | Benchmark harness and the hand-written baseline backend |
-| `examples/fieldwork/`, `examples/hello/` | Reference app and the guide's hello-world app, each with protected acceptance tests |
+| `examples/fieldwork/`, `examples/hello/`, `examples/counter/` | Reference app, the guide's hello-world app, and an app with expressions and rules, each with protected acceptance tests |
 | `docs/` | Language guide, specification, decision records and the progress report |
 | `tests/` | Integration suites; `scripts/collect-evidence.sh` exports acceptance evidence |
 
@@ -185,6 +185,7 @@ The suites build generated apps into `target/nari-apps` and run real HTTP agains
 Implemented:
 
 - The 0.1 grammar and schema, typed IR and graph, formatter, and diagnostics.
+- Typed expressions in `set` values and `require` rules on insert and update actions, with checked integer arithmetic.
 - Rust and web generation with SQLite or PostgreSQL persistence, and additive schema migrations on startup.
 - Local development identity and OpenID Connect sign-in, with CSRF, Origin and Host checks, idempotency receipts, and revision checks.
 - Request telemetry, and Docker deployments from reviewed plans with blue-green releases.
@@ -195,8 +196,9 @@ Implemented:
 Unsupported so far, each rejected with a diagnostic:
 
 - Mobile targets, identity providers other than OpenID Connect, and migrations that remove, rename or retype stored data.
-- Workflows, external effects and adapters, native extensions, and policy expressions.
+- Workflows, external effects and adapters, native extensions, and access policy expressions.
 - Public or anonymous access, list filters, and floats or other types beyond Text, Bool, UUID and Int.
+- Division, text operators other than equality, and functions inside expressions.
 - `automatic_release = true`, and canary releases that split traffic between versions.
 - Live LLM proposers.
 

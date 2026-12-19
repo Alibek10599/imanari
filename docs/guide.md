@@ -198,14 +198,16 @@ Values are one of these:
 | Reference | `@input.title` | Points at a value the runtime supplies |
 | Array | `[title, completed]` | A trailing comma is allowed |
 | Object | `{ completed: true }` | A trailing comma is allowed |
+| Expression | `@record.count + 1` | Operators over values; see [Expressions and rules](#expressions-and-rules) |
 
 Names use ASCII letters, digits and underscores, and cannot start with a digit. A name must be unique among its siblings of the same kind. Unknown properties, unknown blocks and duplicate keys are errors, so a typo never silently does nothing.
 
-There are four references, and each is valid in one place only:
+There are five references, and each is valid only where the table says:
 
 | Reference | Valid in | Meaning |
 | --- | --- | --- |
-| `@input.NAME` | An action's `set`, `id` and `expected_revision` | A declared input of that action |
+| `@input.NAME` | An action's `set`, `id`, `expected_revision` and rules | A declared input of that action |
+| `@record.FIELD` | An update action's `set` and rules | A field of the stored record being updated |
 | `@actor.id` | An insert action's `set`, for the owner field | The signed-in user's id, taken from the session |
 | `@query.items` | A list's `source` | The records returned by the screen's query |
 | `@item.FIELD` | A button's `arguments` | A field of the record the button sits next to |
@@ -281,7 +283,7 @@ action create_task {
 }
 ```
 
-An update names the record with `id` and the revision the caller last saw with `expected_revision`. Its `set` may use inputs or literal values. It cannot assign the owner, the id or the revision.
+An update names the record with `id` and the revision the caller last saw with `expected_revision`. Its `set` may use inputs, literal values or [expressions](#expressions-and-rules). It cannot assign the owner, the id or the revision.
 
 ```nari
 action complete_task {
@@ -306,6 +308,60 @@ action complete_task {
 A list action takes no inputs of its own. The transport adds `limit` (1 to 100) and `after` (a cursor) for pagination.
 
 Each action becomes one HTTP endpoint, `POST /api/actions/NAME`, with a JSON object as the body. Inserts and updates also require an `Idempotency-Key` header, which is what makes [retries safe](#safe-retries). The generated browser client sends all of this for you.
+
+## Expressions and rules
+
+A `set` value can be computed, and an action can refuse a request with a `require` rule. This action comes from [`examples/counter`](../examples/counter/counter.nr):
+
+```nari
+action add {
+  kind = update;
+  entity = Counter;
+  access = signed_in;
+
+  input id {
+    type = UUID;
+  }
+
+  input revision {
+    type = Int;
+  }
+
+  input by {
+    type = Int;
+  }
+
+  require positive_step {
+    check = @input.by > 0;
+    message = "Add at least one.";
+  }
+
+  require within_goal {
+    check = @record.count + @input.by <= @record.goal;
+    message = "That would go past the goal.";
+  }
+
+  id = @input.id;
+  expected_revision = @input.revision;
+  set = {
+    count: @record.count + @input.by,
+    reached: @record.count + @input.by == @record.goal,
+  };
+}
+```
+
+`@record.FIELD` is the stored record, read inside the same transaction as the write. It exists only in update actions. Because the value comes from the database and not from the browser, a client cannot send a count of its own.
+
+| Operators | Work on | Give |
+| --- | --- | --- |
+| `+`, `-`, `*`, unary `-` | Int | Int |
+| `<`, `<=`, `>`, `>=` | Int | Bool |
+| `==`, `!=` | Two values of the same type | Bool |
+| `&&`, `\|\|`, `!` | Bool | Bool |
+
+Multiplication binds tighter than addition, then comparisons, then `&&`, then `||`. Parentheses group. Types never convert on their own, so `@input.by == "1"` is a compile error. Arithmetic is checked: a result outside the safe integer range fails the request with `422 OUT_OF_RANGE` and never wraps around.
+
+A `require` block has a `check`, which must be a Bool expression, and a `message` for the person using the app. When a check is false the request ends with `422 RULE_FAILED`, the rule's name and the message, and nothing is saved. Rules run in name order, after sign-in, input validation, ownership and the revision check, so another user still gets `404` and a stale revision still gets `409`. Insert actions can have rules too, over their inputs. List actions cannot.
 
 ## Screens
 
@@ -450,6 +506,7 @@ These are rejected with a diagnostic rather than half-supported:
 
 - Public or anonymous access, and sharing a record between users.
 - Delete actions, list filters and sorting.
+- Division, text operators other than equality, and functions inside expressions.
 - Floats, dates, nullable fields and references between entities.
 - Custom Rust or JavaScript, workflows and calls to external services.
 - Mobile targets.

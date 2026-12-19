@@ -592,3 +592,230 @@ fn hello_example_compiles_and_is_formatted() {
     assert_eq!(c.app.name, "hello");
     assert_eq!(format_source(src, "hello.nr").expect("hello formats"), src);
 }
+
+const COUNTER: &str = include_str!("../examples/counter/counter.nr");
+const SET: &str = "set = { completed: true };";
+
+fn with_set(set: &str) -> String {
+    mutate(SET, set)
+}
+
+fn with_rule(rule: &str) -> String {
+    mutate(SET, &format!("{SET}\n    {rule}"))
+}
+
+#[test]
+fn counter_example_compiles_and_is_formatted() {
+    let (c, warnings) = compile(COUNTER, "counter.nr").expect("counter compiles");
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(
+        format_source(COUNTER, "counter.nr").expect("formats"),
+        COUNTER
+    );
+    let add = c.app.action("add").unwrap();
+    let names: Vec<&str> = add.rules.iter().map(|r| r.name.as_str()).collect();
+    assert_eq!(names, ["not_reached", "positive_step", "within_goal"]);
+    for code in ["422 OUT_OF_RANGE", "422 RULE_FAILED"] {
+        assert!(add.contract.errors.iter().any(|e| e == code), "{code}");
+    }
+    let create = c.app.action("create_counter").unwrap();
+    assert!(
+        !create
+            .contract
+            .errors
+            .iter()
+            .any(|e| e == "422 OUT_OF_RANGE")
+    );
+    let has = |from: &str, role: &str, to: &str| {
+        c.graph
+            .edges
+            .iter()
+            .any(|e| e.from == from && e.role == role && e.to == to)
+    };
+    assert!(has(
+        "counter/action/add/require/within_goal",
+        "reads_field",
+        "counter/entity/Counter/field/goal"
+    ));
+    assert!(has(
+        "counter/action/add/set/count",
+        "reads_input",
+        "counter/action/add/input/by"
+    ));
+}
+
+#[test]
+fn expressions_parse_with_precedence_and_format_canonically() {
+    let messy = with_set(
+        "set = { completed: !( @record.completed )&&( 1+2 )*3==9 // why\n || -(@input.revision) < - 4 };",
+    );
+    let formatted = format_source(&messy, FILE).expect("formats");
+    assert!(
+        formatted.contains(
+            "completed: !@record.completed && (1 + 2) * 3 == 9 || -@input.revision < -4, // why"
+        ),
+        "{formatted}"
+    );
+    assert_eq!(format_source(&formatted, FILE).unwrap(), formatted);
+    let hash = |src: &str| compile(src, FILE).unwrap().0.semantic_sha256;
+    assert_eq!(hash(&messy), hash(&formatted));
+    assert_eq!(
+        hash(&with_set("set = { completed: 1 - (2 - 3) == 2 };")),
+        hash(&with_set("set = { completed: 1-(2-3)==2 };"))
+    );
+    assert_ne!(
+        hash(&with_set("set = { completed: 1 - (2 - 3) == 2 };")),
+        hash(&with_set("set = { completed: 1 - 2 - 3 == 2 };"))
+    );
+    assert_eq!(
+        hash(&with_set("set = { completed: (true) };")),
+        hash(FIXTURE)
+    );
+}
+
+#[test]
+fn rules_keep_the_semantic_hash_when_reordered_and_count_as_input_use() {
+    let a = "require a { check = @input.revision > 0; message = \"a\"; }";
+    let b = "require b { check = !@record.completed; message = \"b\"; }";
+    let (first, warnings) = compile(&with_rule(&format!("{a}\n    {b}")), FILE).unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let (second, _) = compile(&with_rule(&format!("{b}\n    {a}")), FILE).unwrap();
+    assert_eq!(first.semantic_sha256, second.semantic_sha256);
+    assert_ne!(
+        first.semantic_sha256,
+        compile(FIXTURE, FILE).unwrap().0.semantic_sha256
+    );
+}
+
+#[test]
+fn rejects_badly_typed_expressions_and_rules() {
+    let rule = |body: &str| with_rule(&format!("require r {{ {body} }}"));
+    let cases: Vec<(String, &str, Option<&str>)> = vec![
+        (
+            with_set("set = { completed: 1 + 1 };"),
+            "E_TYPE",
+            Some("1 + 1"),
+        ),
+        (
+            with_set("set = { completed: @record.title };"),
+            "E_TYPE",
+            Some("@record.title"),
+        ),
+        (
+            with_set("set = { completed: !@input.revision };"),
+            "E_TYPE",
+            Some("@input.revision"),
+        ),
+        (
+            with_set("set = { completed: @input.id == \"nope\" };"),
+            "E_TYPE",
+            Some("\"nope\""),
+        ),
+        (
+            with_set("set = { completed: @input.id == @input.revision };"),
+            "E_TYPE",
+            Some("@input.id == @input.revision"),
+        ),
+        (
+            with_set("set = { completed: @record.title < @record.title };"),
+            "E_TYPE",
+            Some("@record.title"),
+        ),
+        (
+            with_set("set = { completed: @record.nope == 1 };"),
+            "E_UNKNOWN_FIELD",
+            Some("@record.nope"),
+        ),
+        (
+            with_set("set = { completed: @actor.id == @input.id };"),
+            "E_REFERENCE_SCOPE",
+            Some("@actor.id"),
+        ),
+        (
+            with_set("set = { completed: done == done };"),
+            "E_TYPE",
+            Some("done"),
+        ),
+        (
+            mutate("title: @input.title,", "title: @record.title,"),
+            "E_REFERENCE_SCOPE",
+            Some("@record.title"),
+        ),
+        (
+            rule("check = @input.revision + 1; message = \"m\";"),
+            "E_TYPE",
+            Some("@input.revision + 1"),
+        ),
+        (rule("check = true;"), "E_MISSING_PROPERTY", None),
+        (rule("message = \"m\";"), "E_MISSING_PROPERTY", None),
+        (
+            rule("check = true; message = \"m\"; severity = high;"),
+            "E_UNKNOWN_PROPERTY",
+            Some("severity"),
+        ),
+        (
+            mutate(
+                "kind = list;",
+                "kind = list;\n    require r { check = true; message = \"m\"; }",
+            ),
+            "E_UNSUPPORTED_FEATURE",
+            Some("r"),
+        ),
+        (
+            with_set(&format!(
+                "set = {{ completed: 1{} == 1 }};",
+                " + 1".repeat(70)
+            )),
+            "E_LIMIT_DEPTH",
+            None,
+        ),
+        (
+            with_set(&format!("set = {{ completed: {}true }};", "!".repeat(70))),
+            "E_LIMIT_DEPTH",
+            None,
+        ),
+        (with_set("set = { completed: 1 = 1 };"), "E_SYNTAX", None),
+        (with_set("set = { completed: (true };"), "E_SYNTAX", None),
+    ];
+    for (src, code, span) in cases {
+        expect(&src, code, span);
+    }
+}
+
+#[test]
+fn rule_changes_are_behavior_diffs_and_outside_repair_scope() {
+    let rule = |check: &str| {
+        with_rule(&format!(
+            "require open {{ check = {check}; message = \"Already done.\"; }}"
+        ))
+    };
+    let (plain, _) = compile(FIXTURE, FILE).unwrap();
+    let (base, _) = compile(&rule("!@record.completed"), FILE).unwrap();
+    let (weakened, _) = compile(&rule("true"), FILE).unwrap();
+    let d = imanari::diff::diff(&plain, &base);
+    let added = d["changes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["node"] == "fieldwork/action/complete_task/require/open")
+        .expect("the rule is listed");
+    assert_eq!(added["category"], "behavior");
+    assert_eq!(added["change"], "added");
+    assert!(
+        added["affected"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a == "fieldwork/action/complete_task")
+    );
+
+    let allowed = vec!["complete_task".to_string()];
+    let err = imanari::patch::check_scope(&base, &weakened, &allowed).unwrap_err();
+    assert_eq!(err.code, "PATCH_SCOPE_VIOLATION");
+    let src = rule("!@record.completed").replace(SET, "set = { completed: !@record.completed };");
+    let (computed, _) = compile(&src, FILE).unwrap();
+    assert_eq!(
+        imanari::patch::check_scope(&base, &computed, &allowed).unwrap(),
+        ["fieldwork/action/complete_task"]
+    );
+}

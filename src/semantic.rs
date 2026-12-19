@@ -1,6 +1,6 @@
 use crate::diag::{Diagnostic, Span};
 use crate::ir::*;
-use crate::syntax::{Block, Document, Entry, Property, Value, ValueKind};
+use crate::syntax::{BinaryOp, Block, Document, Entry, Property, UnaryOp, Value, ValueKind};
 use std::collections::{BTreeMap, BTreeSet};
 
 const UNSUPPORTED_BLOCKS: &[&str] = &[
@@ -85,6 +85,11 @@ struct Checker<'a> {
     app: String,
     diags: Vec<Diagnostic>,
     spans: BTreeMap<String, Span>,
+}
+
+struct Env<'e> {
+    inputs: &'e [Input],
+    record: Option<&'e Entity>,
 }
 
 struct Scope<'a> {
@@ -783,6 +788,240 @@ impl<'a> Checker<'a> {
         Some(input.name.clone())
     }
 
+    fn expr(
+        &mut self,
+        s: &Scope,
+        v: &Value,
+        env: &Env,
+        hint: Option<&'static str>,
+        used: &mut BTreeSet<String>,
+    ) -> Option<(Expr, &'static str)> {
+        match &v.kind {
+            ValueKind::String(text) if hint == Some("UUID") => {
+                if !is_canonical_uuid(text) {
+                    self.err(
+                        "E_TYPE",
+                        "UUID literals must be canonical lowercase strings",
+                        v.span,
+                        &s.id,
+                    );
+                    return None;
+                }
+                let value = Literal::Uuid(text.clone());
+                Some((Expr::Literal { value }, "UUID"))
+            }
+            ValueKind::String(text) => {
+                let value = Literal::Text(text.clone());
+                Some((Expr::Literal { value }, "Text"))
+            }
+            ValueKind::Integer(n) => {
+                let value = Literal::Int(*n);
+                Some((Expr::Literal { value }, "Int"))
+            }
+            ValueKind::Bool(b) => {
+                let value = Literal::Bool(*b);
+                Some((Expr::Literal { value }, "Bool"))
+            }
+            ValueKind::Reference(path) => {
+                let names: Vec<&str> = path.iter().map(|p| p.name.as_str()).collect();
+                let (code, msg) = match names.as_slice() {
+                    ["input", name] => match env.inputs.iter().find(|i| i.name == *name) {
+                        Some(i) => {
+                            used.insert(i.name.clone());
+                            let input = i.name.clone();
+                            return Some((Expr::Input { input }, i.ty.base()));
+                        }
+                        None => ("E_UNRESOLVED", format!("unknown input '{name}'")),
+                    },
+                    ["record", name] => match env.record.map(|e| (e, e.any_field(name))) {
+                        Some((_, Some(f))) => {
+                            let field = f.name.clone();
+                            return Some((Expr::Record { field }, f.ty.base()));
+                        }
+                        Some((e, None)) => (
+                            "E_UNKNOWN_FIELD",
+                            format!("entity {} has no field '{name}'", e.name),
+                        ),
+                        None => (
+                            "E_REFERENCE_SCOPE",
+                            "@record is only valid in update actions".to_string(),
+                        ),
+                    },
+                    ["actor", ..] => (
+                        "E_REFERENCE_SCOPE",
+                        "@actor.id may only assign the owner field of an insert".to_string(),
+                    ),
+                    ["query" | "item", ..] => (
+                        "E_REFERENCE_SCOPE",
+                        format!("@{} is only valid inside screens", names[0]),
+                    ),
+                    _ => (
+                        "E_UNRESOLVED",
+                        format!("cannot resolve @{}", names.join(".")),
+                    ),
+                };
+                self.err(code, msg, v.span, &s.id);
+                None
+            }
+            ValueKind::Unary(op, arg) => {
+                let want = match op {
+                    UnaryOp::Not => "Bool",
+                    UnaryOp::Neg => "Int",
+                };
+                let (inner, ty) = self.expr(s, arg, env, None, used)?;
+                if ty != want {
+                    self.err(
+                        "E_TYPE",
+                        format!(
+                            "operator '{}' needs a {want} operand, found {ty}",
+                            op.symbol()
+                        ),
+                        arg.span,
+                        &s.id,
+                    );
+                    return None;
+                }
+                let arg = Box::new(inner);
+                Some((Expr::Unary { op: *op, arg }, want))
+            }
+            ValueKind::Binary(op, l, r) => {
+                let text = |v: &Value| matches!(v.kind, ValueKind::String(_));
+                let (left, right) = if text(l) && !text(r) {
+                    let right = self.expr(s, r, env, None, used);
+                    let left = self.expr(s, l, env, right.as_ref().map(|x| x.1), used);
+                    (left, right)
+                } else {
+                    let left = self.expr(s, l, env, None, used);
+                    let right = self.expr(s, r, env, left.as_ref().map(|x| x.1), used);
+                    (left, right)
+                };
+                let ((left, lt), (right, rt)) = (left?, right?);
+                let (want, result) = match op {
+                    BinaryOp::Or | BinaryOp::And => (Some("Bool"), "Bool"),
+                    BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul => (Some("Int"), "Int"),
+                    BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge => {
+                        (Some("Int"), "Bool")
+                    }
+                    BinaryOp::Eq | BinaryOp::Ne => (None, "Bool"),
+                };
+                let mut ok = true;
+                match want {
+                    Some(want) => {
+                        for (ty, side) in [(lt, l), (rt, r)] {
+                            if ty != want {
+                                self.err(
+                                    "E_TYPE",
+                                    format!(
+                                        "operator '{}' needs {want} operands, found {ty}",
+                                        op.symbol()
+                                    ),
+                                    side.span,
+                                    &s.id,
+                                );
+                                ok = false;
+                            }
+                        }
+                    }
+                    None if lt != rt => {
+                        self.err(
+                            "E_TYPE",
+                            format!("cannot compare {lt} with {rt} (no implicit casts)"),
+                            v.span,
+                            &s.id,
+                        );
+                        ok = false;
+                    }
+                    None => {}
+                }
+                let (left, right) = (Box::new(left), Box::new(right));
+                ok.then_some((
+                    Expr::Binary {
+                        op: *op,
+                        left,
+                        right,
+                    },
+                    result,
+                ))
+            }
+            _ => {
+                self.type_err(s, v, "a literal, reference or expression");
+                None
+            }
+        }
+    }
+
+    fn rules(
+        &mut self,
+        s: &Scope<'a>,
+        kind: ActionKind,
+        env: &Env,
+        used: &mut BTreeSet<String>,
+    ) -> Option<Vec<Rule>> {
+        let mut ok = true;
+        let mut out = Vec::new();
+        for rb in s.blocks("require") {
+            let name = rb.name.name.as_str();
+            let id = format!("{}/require/{name}", s.id);
+            let rs = self.scope(
+                id.clone(),
+                rb.span,
+                &rb.entries,
+                &["check", "message"],
+                &[],
+                false,
+            );
+            if kind == ActionKind::List {
+                self.err(
+                    "E_UNSUPPORTED_FEATURE",
+                    "list actions cannot declare require rules",
+                    rb.name.span,
+                    &id,
+                );
+                ok = false;
+                continue;
+            }
+            let check = match self.require(&rs, "check") {
+                Some(v) => match self.expr(&rs, v, env, None, used) {
+                    Some((e, "Bool")) => Some(e),
+                    Some((_, ty)) => {
+                        self.err(
+                            "E_TYPE",
+                            format!("check must be a Bool expression, found {ty}"),
+                            v.span,
+                            &id,
+                        );
+                        None
+                    }
+                    None => None,
+                },
+                None => None,
+            };
+            let message = match self.string(&rs, "message", true) {
+                Some((m, span)) if m.chars().count() > 200 => {
+                    self.err(
+                        "E_CONSTRAINT",
+                        "message must have at most 200 characters",
+                        span,
+                        &id,
+                    );
+                    None
+                }
+                other => other.map(|(m, _)| m.to_string()),
+            };
+            match (check, message) {
+                (Some(check), Some(message)) => out.push(Rule {
+                    id,
+                    name: name.into(),
+                    check,
+                    message,
+                }),
+                _ => ok = false,
+            }
+        }
+        out.sort_by(|a, b| a.name.cmp(&b.name));
+        ok.then_some(out)
+    }
+
     fn action(
         &mut self,
         b: &'a Block,
@@ -796,7 +1035,7 @@ impl<'a> Checker<'a> {
             b.span,
             &b.entries,
             &["kind", "entity", "access", "set", "id", "expected_revision"],
-            &["input"],
+            &["input", "require"],
             false,
         );
         let kind = self.one_of(
@@ -911,6 +1150,17 @@ impl<'a> Checker<'a> {
                 }
             }
         };
+        let env = Env {
+            inputs: &inputs,
+            record: (kind == ActionKind::Update).then_some(entity),
+        };
+        let rules = match self.rules(&s, kind, &env, &mut used) {
+            Some(r) => r,
+            None => {
+                inputs_ok = false;
+                Vec::new()
+            }
+        };
         for i in &inputs {
             if !used.contains(&i.name) {
                 self.diags.push(
@@ -927,7 +1177,11 @@ impl<'a> Checker<'a> {
         if !inputs_ok {
             return None;
         }
-        let contract = contract(name, kind, entity, &inputs);
+        let computes = set
+            .iter()
+            .any(|a| matches!(&a.binding, Binding::Expr { expr } if expr.computes()))
+            || rules.iter().any(|r| r.check.computes());
+        let contract = contract(name, kind, entity, &inputs, &rules, computes);
         Some(Action {
             id,
             name: name.into(),
@@ -938,6 +1192,7 @@ impl<'a> Checker<'a> {
             id_input,
             revision_input,
             set,
+            rules,
             contract,
         })
     }
@@ -992,8 +1247,12 @@ impl<'a> Checker<'a> {
                 ok = false;
                 continue;
             }
+            let env = Env {
+                inputs,
+                record: (kind == ActionKind::Update).then_some(entity),
+            };
             let binding = match &val.kind {
-                ValueKind::Reference(path) => {
+                ValueKind::Reference(path) if path[0].name != "record" => {
                     let names: Vec<&str> = path.iter().map(|p| p.name.as_str()).collect();
                     match names.as_slice() {
                         ["actor", "id"] if is_owner => Some(Binding::ActorId),
@@ -1050,6 +1309,23 @@ impl<'a> Checker<'a> {
                             );
                             None
                         }
+                    }
+                }
+                ValueKind::Reference(_) | ValueKind::Unary(..) | ValueKind::Binary(..) => {
+                    match self.expr(s, val, &env, None, used) {
+                        Some((_, ty)) if ty != field.ty.base() => {
+                            self.err(
+                                "E_TYPE",
+                                format!(
+                                    "expression is {ty} but field '{field_name}' is {} (no implicit casts)",
+                                    field.ty.base()
+                                ),
+                                val.span,
+                                &s.id,
+                            );
+                            None
+                        }
+                        other => other.map(|(expr, _)| Binding::Expr { expr }),
                     }
                 }
                 _ => self
@@ -1786,7 +2062,14 @@ fn database_problem(v: &str) -> Option<&'static str> {
     None
 }
 
-fn contract(name: &str, kind: ActionKind, entity: &Entity, inputs: &[Input]) -> Contract {
+fn contract(
+    name: &str,
+    kind: ActionKind,
+    entity: &Entity,
+    inputs: &[Input],
+    rules: &[Rule],
+    computes: bool,
+) -> Contract {
     let mut ins: BTreeMap<String, String> = inputs
         .iter()
         .map(|i| (i.name.clone(), i.ty.describe()))
@@ -1831,12 +2114,22 @@ fn contract(name: &str, kind: ActionKind, entity: &Entity, inputs: &[Input]) -> 
             )
         }
     };
+    if !rules.is_empty() {
+        errors.push("422 RULE_FAILED");
+    }
+    if computes {
+        errors.push("422 OUT_OF_RANGE");
+    }
     errors.sort();
     Contract {
         transport: format!("POST /api/actions/{name}"),
         inputs: ins,
         output,
         errors: errors.into_iter().map(String::from).collect(),
+        rules: rules
+            .iter()
+            .map(|r| (r.name.clone(), r.message.clone()))
+            .collect(),
         effects,
         requires_idempotency_key: kind.mutates(),
     }
@@ -1898,8 +2191,29 @@ pub fn build_graph(app: &App) -> Graph {
             node(&s.id, "assignment");
             edge(&a.id, "has_assignment", &s.id);
             edge(&s.id, "assigns", &format!("{}/field/{}", ent.id, s.field));
-            if let Binding::Input { input } = &s.binding {
-                edge(&s.id, "reads_input", &format!("{}/input/{input}", a.id));
+            match &s.binding {
+                Binding::Input { input } => {
+                    edge(&s.id, "reads_input", &format!("{}/input/{input}", a.id));
+                }
+                Binding::Expr { expr } => {
+                    for input in expr.inputs() {
+                        edge(&s.id, "reads_input", &format!("{}/input/{input}", a.id));
+                    }
+                    for f in expr.record_fields() {
+                        edge(&s.id, "reads_field", &format!("{}/field/{f}", ent.id));
+                    }
+                }
+                _ => {}
+            }
+        }
+        for r in &a.rules {
+            node(&r.id, "rule");
+            edge(&a.id, "has_rule", &r.id);
+            for input in r.check.inputs() {
+                edge(&r.id, "reads_input", &format!("{}/input/{input}", a.id));
+            }
+            for f in r.check.record_fields() {
+                edge(&r.id, "reads_field", &format!("{}/field/{f}", ent.id));
             }
         }
         if let Some(i) = &a.id_input {

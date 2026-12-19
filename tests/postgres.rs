@@ -368,3 +368,97 @@ fn postgres_applies_additive_migrations_and_refuses_destructive_ones() {
     let err = refused(b, &c.dir.join("foreign.db"), &foreign);
     assert!(err.contains("no Imanari schema fingerprint"), "{err}");
 }
+
+#[test]
+fn postgres_rules_and_computed_updates_hold_across_instances() {
+    let Some(c) = Cluster::start("pg-expr", false) else {
+        return;
+    };
+    let b = example("counter");
+    let url = c.database("counter");
+    let (one, a1, _) = on(&b, &c, &url);
+    let (two, a2, other) = on(&b, &c, &url);
+    assert_eq!(a1.actor, a2.actor);
+    let add = |port: u16, s: &Session, input: Value, key: &str| {
+        let r = call(port, Some(s), "add", &input, Some(key)).unwrap();
+        (r.status, r.json())
+    };
+    let made = call(
+        one.port,
+        Some(&a1),
+        "create_counter",
+        &json!({ "label": "Laps", "goal": 2 }),
+        Some("c1"),
+    )
+    .unwrap();
+    assert_eq!(made.status, 200, "{:?}", made.json());
+    let id = made.json()["data"]["id"].clone();
+
+    let n = 8;
+    let barrier = Arc::new(Barrier::new(n));
+    let handles: Vec<_> = (0..n)
+        .map(|i| {
+            let (barrier, id) = (barrier.clone(), id.clone());
+            let (port, s) = if i % 2 == 0 {
+                (one.port, a1.clone())
+            } else {
+                (two.port, a2.clone())
+            };
+            std::thread::spawn(move || {
+                barrier.wait();
+                call(
+                    port,
+                    Some(&s),
+                    "add",
+                    &json!({ "id": id, "revision": 1, "by": 1 }),
+                    Some(&format!("race-{i}")),
+                )
+                .unwrap()
+                .status
+            })
+        })
+        .collect();
+    let statuses: Vec<u16> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+    assert_eq!(
+        statuses.iter().filter(|s| **s == 200).count(),
+        1,
+        "{statuses:?}"
+    );
+    assert_eq!(
+        statuses.iter().filter(|s| **s == 409).count(),
+        n - 1,
+        "{statuses:?}"
+    );
+
+    let (status, body) = add(
+        two.port,
+        &a2,
+        json!({ "id": id, "revision": 2, "by": 5 }),
+        "over",
+    );
+    assert_eq!(status, 422, "{body}");
+    assert_eq!(body["error"]["rule"], "within_goal");
+    let (status, _) = add(
+        two.port,
+        &other,
+        json!({ "id": id, "revision": 2, "by": 5 }),
+        "peek",
+    );
+    assert_eq!(status, 404);
+    let (status, body) = add(
+        two.port,
+        &a2,
+        json!({ "id": id, "revision": 2, "by": 1 }),
+        "last",
+    );
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["data"]["count"], 2);
+    assert_eq!(body["data"]["reached"], true);
+    assert_eq!(
+        c.psql(
+            "counter",
+            "SELECT \"count\", reached, revision FROM \"entity_Counter\""
+        ),
+        "2|1|3"
+    );
+}
