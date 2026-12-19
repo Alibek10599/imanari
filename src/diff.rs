@@ -48,6 +48,9 @@ fn flatten(c: &Compiled) -> BTreeMap<String, (String, Json)> {
             put(&f.id, "field", ir::to_json(f));
         }
     }
+    for x in &app.extensions {
+        put(&x.id, "extension", ir::to_json(x));
+    }
     for a in &app.actions {
         put(
             &a.id,
@@ -90,6 +93,10 @@ fn category(kind: &str, key: &str) -> Option<&'static str> {
         ("action", "id_input" | "revision_input") => "input/output",
         ("input", _) => "input/output",
         ("assignment" | "rule", _) => "behavior",
+        ("extension", "") => "capability",
+        ("extension", "isolation") => "trust",
+        ("extension", "inputs" | "returns") => "input/output",
+        ("extension", "sha256" | "source") => "behavior",
         ("entity", "") => "data migration",
         ("entity", "owner_field") => "access",
         ("field", "" | "type") => "data migration",
@@ -120,6 +127,7 @@ fn affected(graphs: &[&Graph], start: &str) -> Vec<String> {
         "has_assignment",
         "has_rule",
         "reads_field",
+        "calls",
         "has_field",
         "owned_by",
         "assigns",
@@ -226,6 +234,11 @@ pub fn diff(base: &Compiled, cur: &Compiled) -> Json {
                             _ => "changed in both directions",
                         };
                         detail = format!("{detail} ({verdict})");
+                    }
+                    if k == "isolation" && n.get(k) == Some(&json!("native")) {
+                        detail = format!(
+                            "{detail} (widened: trusted in-process code can exceed declared effects)"
+                        );
                     }
                     push("modified", k, detail);
                 }

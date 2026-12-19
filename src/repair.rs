@@ -243,8 +243,8 @@ pub fn validate_static(
             message: "patch must declare affected nodes and an allowed scope".into(),
         });
     }
-    let text = patch::apply_text(p, project_file, base_src)?;
-    let cand = crate::compile(&text, project_file).map_err(|ds| Rejected {
+    let text = patch::apply_text(p, project_file, base_src, &base.extension_sources)?;
+    let mut cand = crate::compile(&text, project_file).map_err(|ds| Rejected {
         code: "PATCH_CHECK_FAILED",
         message: ds
             .iter()
@@ -253,6 +253,7 @@ pub fn validate_static(
             .collect::<Vec<_>>()
             .join("; "),
     })?;
+    cand.0.attach_extensions(base.extension_sources.clone());
     let changed = patch::check_scope(base, &cand.0, &p.allowed_scope)?;
     if pipeline::policy_hash(base) != pipeline::policy_hash(&cand.0) {
         return Err(Rejected {
@@ -771,10 +772,7 @@ pub fn run(
         .iter()
         .any(|r| r.passed && r.name.ends_with(&format!("({})", failing_test[0].file)));
     let all_pass = results.iter().all(|r| r.passed);
-    let running_unchanged = fs::read(&p.file)
-        .map(|b| ir::sha256_hex(&b))
-        .ok()
-        .as_deref()
+    let running_unchanged = crate::extensions::source_hash_on_disk(&p.dir, &p.file, c).as_deref()
         == Some(c.source_sha256.as_str());
     report["dynamic_validation"] = json!({
         "result": if all_pass && repro_fixed && fixtures_intact { "passed" } else { "failed" },
@@ -952,10 +950,7 @@ pub fn apply(
             "candidate failed the protected suite during apply".into(),
         );
     }
-    if fs::read(&p.file)
-        .map(|b| ir::sha256_hex(&b))
-        .ok()
-        .as_deref()
+    if crate::extensions::source_hash_on_disk(&p.dir, &p.file, c).as_deref()
         != Some(c.source_sha256.as_str())
     {
         return reject("PATCH_STALE", "source changed during apply".into());

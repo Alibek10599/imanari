@@ -8,6 +8,7 @@ pub mod context;
 pub mod deploy;
 pub mod diag;
 pub mod diff;
+pub mod extensions;
 pub mod fmt;
 pub mod http;
 pub mod ir;

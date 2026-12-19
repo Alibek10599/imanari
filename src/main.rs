@@ -206,7 +206,8 @@ fn project(path: Option<PathBuf>) -> Result<Project, Failure> {
 
 fn load(p: &Project) -> Result<(String, ir::Compiled, Vec<Diagnostic>), Failure> {
     let src = p.read().map_err(|e| Failure::new(3, "E_IO", e))?;
-    let (compiled, warnings) = imanari::compile(&src, &p.file_name).map_err(Failure::diags)?;
+    let (mut compiled, warnings) = imanari::compile(&src, &p.file_name).map_err(Failure::diags)?;
+    imanari::extensions::attach(&p.dir, &mut compiled).map_err(Failure::diags)?;
     Ok((src, compiled, warnings))
 }
 

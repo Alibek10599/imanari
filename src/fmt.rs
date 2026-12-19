@@ -203,6 +203,10 @@ pub fn inline(v: &Value) -> String {
             op.symbol(),
             operand(right, op.precedence() + 1)
         ),
+        ValueKind::Call(name, args) => {
+            let parts: Vec<String> = args.iter().map(inline).collect();
+            format!("{}({})", name.name, parts.join(", "))
+        }
         ValueKind::Object(m) if m.is_empty() => "{}".into(),
         ValueKind::Object(m) => {
             let parts: Vec<String> = m

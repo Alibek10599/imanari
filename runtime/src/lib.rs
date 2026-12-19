@@ -347,6 +347,180 @@ pub fn rec_text<'a>(rec: &'a Value, field: &str) -> Result<&'a str, ApiError> {
     rec[field].as_str().ok_or_else(missing_column)
 }
 
+pub enum ExtArg<'a> {
+    Text(&'a str),
+    Int(i64),
+    Bool(bool),
+}
+
+fn extension_failed(name: &str, why: impl std::fmt::Display) -> ApiError {
+    log(&format!("extension {name} failed: {why}"));
+    ApiError::new(
+        500,
+        "EXTENSION_FAILED",
+        format!("extension '{name}' failed"),
+    )
+}
+
+pub fn native<T>(name: &'static str, f: impl FnOnce() -> T) -> Result<T, ApiError> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
+        .map_err(|_| extension_failed(name, "panicked"))
+}
+
+pub fn ext_int(v: i64) -> Result<i64, ApiError> {
+    in_range(Some(v))
+}
+
+pub fn ext_uuid(name: &'static str, v: String) -> Result<String, ApiError> {
+    if is_canonical_uuid(&v) {
+        Ok(v)
+    } else {
+        Err(extension_failed(
+            name,
+            "returned a value that is not a canonical UUID",
+        ))
+    }
+}
+
+#[cfg(feature = "wasm")]
+pub mod wasm {
+    use super::{ApiError, ExtArg, ext_uuid, extension_failed, in_range};
+    use std::sync::OnceLock;
+    use wasmi::{Config, Engine, Linker, Module, Store, StoreLimits, StoreLimitsBuilder};
+
+    pub const FUEL: u64 = 20_000_000;
+    pub const MEMORY_BYTES: usize = 32 << 20;
+    pub const MAX_OUTPUT_BYTES: usize = 1 << 20;
+
+    pub struct Wasm {
+        pub name: &'static str,
+        bytes: &'static [u8],
+        module: OnceLock<Result<(Engine, Module), String>>,
+    }
+
+    impl Wasm {
+        pub const fn new(name: &'static str, bytes: &'static [u8]) -> Self {
+            Wasm {
+                name,
+                bytes,
+                module: OnceLock::new(),
+            }
+        }
+
+        fn compiled(&self) -> Result<&(Engine, Module), String> {
+            self.module
+                .get_or_init(|| {
+                    let mut config = Config::default();
+                    config.consume_fuel(true);
+                    let engine = Engine::new(&config);
+                    let module = Module::new(&engine, self.bytes).map_err(|e| e.to_string())?;
+                    if let Some(i) = module.imports().next() {
+                        return Err(format!(
+                            "module imports {}::{}; extensions get no host functions",
+                            i.module(),
+                            i.name()
+                        ));
+                    }
+                    Ok((engine, module))
+                })
+                .as_ref()
+                .map_err(Clone::clone)
+        }
+
+        pub fn load(&self) -> Result<(), String> {
+            self.compiled().map(|_| ())
+        }
+
+        fn run(&self, args: &[ExtArg]) -> Result<Vec<u8>, ApiError> {
+            let fail = |e: &dyn std::fmt::Display| extension_failed(self.name, e);
+            let (engine, module) = self.compiled().map_err(|e| fail(&e))?;
+            let mut input = Vec::new();
+            for a in args {
+                match a {
+                    ExtArg::Int(n) => input.extend_from_slice(&n.to_le_bytes()),
+                    ExtArg::Bool(b) => input.push(u8::from(*b)),
+                    ExtArg::Text(s) => {
+                        let len = u32::try_from(s.len()).map_err(|_| fail(&"input too large"))?;
+                        input.extend_from_slice(&len.to_le_bytes());
+                        input.extend_from_slice(s.as_bytes());
+                    }
+                }
+            }
+            let len = u32::try_from(input.len()).map_err(|_| fail(&"input too large"))?;
+            let limits = StoreLimitsBuilder::new()
+                .memory_size(MEMORY_BYTES)
+                .instances(1)
+                .memories(1)
+                .tables(1)
+                .build();
+            let mut store = Store::new(engine, limits);
+            store.limiter(|l| l);
+            store.set_fuel(FUEL).map_err(|e| fail(&e))?;
+            let instance = Linker::<StoreLimits>::new(engine)
+                .instantiate_and_start(&mut store, module)
+                .map_err(|e| fail(&e))?;
+            let memory = instance
+                .get_memory(&store, "memory")
+                .ok_or_else(|| fail(&"module exports no memory"))?;
+            let alloc = instance
+                .get_typed_func::<u32, u32>(&store, "nari_alloc")
+                .map_err(|e| fail(&e))?;
+            let call = instance
+                .get_typed_func::<(), u64>(&store, "nari_call")
+                .map_err(|e| fail(&e))?;
+            let ptr = alloc.call(&mut store, len).map_err(|e| fail(&e))?;
+            memory
+                .write(&mut store, ptr as usize, &input)
+                .map_err(|e| fail(&e))?;
+            let packed = call.call(&mut store, ()).map_err(|e| fail(&e))?;
+            let (ptr, len) = ((packed >> 32) as usize, (packed & 0xffff_ffff) as usize);
+            if len > MAX_OUTPUT_BYTES {
+                return Err(fail(&format!(
+                    "returned {len} bytes; the limit is {MAX_OUTPUT_BYTES}"
+                )));
+            }
+            let mut out = vec![0; len];
+            memory.read(&store, ptr, &mut out).map_err(|e| fail(&e))?;
+            Ok(out)
+        }
+
+        pub fn int(&self, args: &[ExtArg]) -> Result<i64, ApiError> {
+            let bytes: [u8; 8] = self
+                .run(args)?
+                .try_into()
+                .map_err(|_| extension_failed(self.name, "returned a malformed Int"))?;
+            in_range(Some(i64::from_le_bytes(bytes)))
+        }
+
+        pub fn boolean(&self, args: &[ExtArg]) -> Result<bool, ApiError> {
+            match self.run(args)?.as_slice() {
+                [0] => Ok(false),
+                [1] => Ok(true),
+                _ => Err(extension_failed(self.name, "returned a malformed Bool")),
+            }
+        }
+
+        pub fn text(&self, args: &[ExtArg]) -> Result<String, ApiError> {
+            String::from_utf8(self.run(args)?)
+                .map_err(|_| extension_failed(self.name, "returned invalid UTF-8"))
+        }
+
+        pub fn uuid(&self, args: &[ExtArg]) -> Result<String, ApiError> {
+            ext_uuid(self.name, self.text(args)?)
+        }
+    }
+
+    pub fn load(all: &[&Wasm]) -> bool {
+        all.iter().all(|w| match w.load() {
+            Ok(()) => true,
+            Err(e) => {
+                super::log(&format!("extension {} cannot load: {e}", w.name));
+                false
+            }
+        })
+    }
+}
+
 pub fn input_hash(action: &str, fields: &[(&str, Value)]) -> String {
     let mut sorted: Vec<&(&str, Value)> = fields.iter().collect();
     sorted.sort_by(|a, b| a.0.cmp(b.0));

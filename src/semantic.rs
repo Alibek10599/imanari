@@ -7,7 +7,6 @@ const UNSUPPORTED_BLOCKS: &[&str] = &[
     "workflow",
     "effect",
     "adapter",
-    "extension",
     "function",
     "job",
     "deployment",
@@ -37,6 +36,17 @@ fn issuer_problem(v: &str) -> Option<&'static str> {
     }
     None
 }
+
+const RUST_KEYWORDS: &[&str] = &[
+    "abstract", "as", "async", "await", "become", "box", "break", "const", "continue", "crate",
+    "do", "dyn", "else", "enum", "extern", "final", "fn", "for", "gen", "if", "impl", "in", "let",
+    "loop", "macro", "match", "mod", "move", "mut", "override", "priv", "pub", "ref", "return",
+    "self", "static", "struct", "super", "trait", "try", "type", "typeof", "unsafe", "unsized",
+    "use", "virtual", "where", "while", "yield",
+];
+const MAX_EXTENSION_INPUTS: usize = 16;
+const BASE_TYPES: &[&str] = &["Text", "Bool", "UUID", "Int"];
+const LATER_TYPES: &[&str] = &["Float", "Decimal", "Date", "DateTime", "Json", "Bytes"];
 
 const RESERVED_ROUTES: &[&str] = &["/api", "/_nari", "/assets"];
 const RESERVED_DB_DIRS: &[&str] = &[
@@ -69,10 +79,12 @@ pub fn check(doc: &Document, src: &str) -> Result<(Compiled, Vec<Diagnostic>), V
                 semantic_sha256: semantic_hash(&app),
                 graph_sha256: graph_hash(&graph),
                 source_sha256: sha256_hex(src.as_bytes()),
+                file_sha256: sha256_hex(src.as_bytes()),
                 file: doc.file.clone(),
                 spans: c.spans,
                 app,
                 graph,
+                extension_sources: BTreeMap::new(),
             };
             Ok((compiled, diags))
         }
@@ -90,6 +102,7 @@ struct Checker<'a> {
 struct Env<'e> {
     inputs: &'e [Input],
     record: Option<&'e Entity>,
+    extensions: &'e [Extension],
 }
 
 struct Scope<'a> {
@@ -354,7 +367,14 @@ impl<'a> Checker<'a> {
             &doc.entries,
             &["targets"],
             &[
-                "identity", "entity", "action", "screen", "runtime", "recovery", "repair",
+                "identity",
+                "entity",
+                "extension",
+                "action",
+                "screen",
+                "runtime",
+                "recovery",
+                "repair",
             ],
             true,
         );
@@ -386,9 +406,14 @@ impl<'a> Checker<'a> {
         entities.sort_by(|a, b| a.name.cmp(&b.name));
         let entity_blocks: BTreeSet<&str> =
             top.blocks("entity").map(|b| b.name.name.as_str()).collect();
+        let mut extensions: Vec<Extension> = top
+            .blocks("extension")
+            .filter_map(|b| self.extension(b))
+            .collect();
+        extensions.sort_by(|a, b| a.name.cmp(&b.name));
         let mut actions: Vec<Action> = top
             .blocks("action")
-            .filter_map(|b| self.action(b, &entities, &entity_blocks))
+            .filter_map(|b| self.action(b, &entities, &entity_blocks, &extensions))
             .collect();
         actions.sort_by(|a, b| a.name.cmp(&b.name));
         let action_blocks: BTreeSet<&str> =
@@ -422,6 +447,7 @@ impl<'a> Checker<'a> {
             targets: targets?,
             identity: identity?,
             entities,
+            extensions,
             actions,
             screens,
             runtime: runtime?,
@@ -737,6 +763,67 @@ impl<'a> Checker<'a> {
         })
     }
 
+    fn extension(&mut self, b: &'a Block) -> Option<Extension> {
+        let name = b.name.name.as_str();
+        let id = self.id(&["extension", name]);
+        let s = self.scope(
+            id.clone(),
+            b.span,
+            &b.entries,
+            &["isolation", "returns"],
+            &["input"],
+            false,
+        );
+        let mut ok = true;
+        if RUST_KEYWORDS.contains(&name) {
+            self.err(
+                "E_RESERVED_WORD",
+                format!("'{name}' is a Rust keyword and cannot name an extension"),
+                b.name.span,
+                &id,
+            );
+            ok = false;
+        }
+        let isolation = match s.props.get("isolation") {
+            Some(_) => self.one_of(&s, "isolation", &["wasm", "native"], &[]),
+            None => Some("wasm"),
+        };
+        let returns = self.one_of(&s, "returns", BASE_TYPES, LATER_TYPES);
+        let mut inputs = Vec::new();
+        for ib in s.blocks("input") {
+            let iname = ib.name.name.as_str();
+            let iid = format!("{id}/input/{iname}");
+            let is = self.scope(iid.clone(), ib.span, &ib.entries, &["type"], &[], false);
+            match self.one_of(&is, "type", BASE_TYPES, LATER_TYPES) {
+                Some(ty) => inputs.push(Param {
+                    id: iid,
+                    name: iname.into(),
+                    ty: ty.into(),
+                }),
+                None => ok = false,
+            }
+        }
+        if inputs.len() > MAX_EXTENSION_INPUTS {
+            self.err(
+                "E_LIMIT",
+                format!("an extension takes at most {MAX_EXTENSION_INPUTS} inputs"),
+                b.name.span,
+                &id,
+            );
+            ok = false;
+        }
+        let (isolation, returns) = (isolation?, returns?);
+        ok.then(|| Extension {
+            id,
+            name: name.into(),
+            isolation: isolation.into(),
+            inputs,
+            returns: returns.into(),
+            source: format!("extensions/{name}.rs"),
+            sha256: String::new(),
+        })
+    }
+
     fn input_ref(
         &mut self,
         s: &Scope<'a>,
@@ -943,6 +1030,58 @@ impl<'a> Checker<'a> {
                     result,
                 ))
             }
+            ValueKind::Call(name, args) => {
+                let Some(ext) = env.extensions.iter().find(|x| x.name == name.name) else {
+                    self.err(
+                        "E_UNRESOLVED",
+                        format!("unknown extension '{}'", name.name),
+                        name.span,
+                        &s.id,
+                    );
+                    return None;
+                };
+                if args.len() != ext.inputs.len() {
+                    self.err(
+                        "E_TYPE",
+                        format!(
+                            "extension '{}' takes {} argument(s), found {}",
+                            ext.name,
+                            ext.inputs.len(),
+                            args.len()
+                        ),
+                        v.span,
+                        &s.id,
+                    );
+                    return None;
+                }
+                let mut out = Vec::new();
+                let mut ok = true;
+                for (arg, param) in args.iter().zip(&ext.inputs) {
+                    let hint = (param.ty == "UUID").then_some("UUID");
+                    match self.expr(s, arg, env, hint, used) {
+                        Some((e, ty)) if ty == param.ty => out.push(e),
+                        Some((_, ty)) => {
+                            self.err(
+                                "E_TYPE",
+                                format!(
+                                    "input '{}' of extension '{}' is {}, found {ty} (no implicit casts)",
+                                    param.name, ext.name, param.ty
+                                ),
+                                arg.span,
+                                &s.id,
+                            );
+                            ok = false;
+                        }
+                        None => ok = false,
+                    }
+                }
+                let call = Expr::Call {
+                    extension: ext.name.clone(),
+                    args: out,
+                    returns: ext.returns.clone(),
+                };
+                ok.then_some((call, base_name(&ext.returns)))
+            }
             _ => {
                 self.type_err(s, v, "a literal, reference or expression");
                 None
@@ -1027,6 +1166,7 @@ impl<'a> Checker<'a> {
         b: &'a Block,
         entities: &[Entity],
         entity_blocks: &BTreeSet<&str>,
+        extensions: &[Extension],
     ) -> Option<Action> {
         let name = b.name.name.as_str();
         let id = self.id(&["action", name]);
@@ -1141,7 +1281,7 @@ impl<'a> Checker<'a> {
         let set = if kind == ActionKind::List {
             Vec::new()
         } else {
-            let assigns = self.set(&s, kind, entity, &inputs, &mut used);
+            let assigns = self.set(&s, kind, entity, &inputs, extensions, &mut used);
             match assigns {
                 Some(a) => a,
                 None => {
@@ -1153,6 +1293,7 @@ impl<'a> Checker<'a> {
         let env = Env {
             inputs: &inputs,
             record: (kind == ActionKind::Update).then_some(entity),
+            extensions,
         };
         let rules = match self.rules(&s, kind, &env, &mut used) {
             Some(r) => r,
@@ -1181,7 +1322,20 @@ impl<'a> Checker<'a> {
             .iter()
             .any(|a| matches!(&a.binding, Binding::Expr { expr } if expr.computes()))
             || rules.iter().any(|r| r.check.computes());
-        let contract = contract(name, kind, entity, &inputs, &rules, computes);
+        let called: BTreeSet<String> = set
+            .iter()
+            .filter_map(|a| match &a.binding {
+                Binding::Expr { expr } => Some(expr.calls()),
+                _ => None,
+            })
+            .chain(rules.iter().map(|r| r.check.calls()))
+            .flatten()
+            .collect();
+        let calls: Vec<&Extension> = extensions
+            .iter()
+            .filter(|x| called.contains(&x.name))
+            .collect();
+        let contract = contract(name, kind, entity, &inputs, &rules, computes, &calls);
         Some(Action {
             id,
             name: name.into(),
@@ -1203,6 +1357,7 @@ impl<'a> Checker<'a> {
         kind: ActionKind,
         entity: &Entity,
         inputs: &[Input],
+        extensions: &[Extension],
         used: &mut BTreeSet<String>,
     ) -> Option<Vec<Assign>> {
         let v = self.require(s, "set")?;
@@ -1250,6 +1405,7 @@ impl<'a> Checker<'a> {
             let env = Env {
                 inputs,
                 record: (kind == ActionKind::Update).then_some(entity),
+                extensions,
             };
             let binding = match &val.kind {
                 ValueKind::Reference(path) if path[0].name != "record" => {
@@ -1311,10 +1467,12 @@ impl<'a> Checker<'a> {
                         }
                     }
                 }
-                ValueKind::Reference(_) | ValueKind::Unary(..) | ValueKind::Binary(..) => {
-                    match self.expr(s, val, &env, None, used) {
-                        Some((_, ty)) if ty != field.ty.base() => {
-                            self.err(
+                ValueKind::Reference(_)
+                | ValueKind::Unary(..)
+                | ValueKind::Binary(..)
+                | ValueKind::Call(..) => match self.expr(s, val, &env, None, used) {
+                    Some((_, ty)) if ty != field.ty.base() => {
+                        self.err(
                                 "E_TYPE",
                                 format!(
                                     "expression is {ty} but field '{field_name}' is {} (no implicit casts)",
@@ -1323,11 +1481,10 @@ impl<'a> Checker<'a> {
                                 val.span,
                                 &s.id,
                             );
-                            None
-                        }
-                        other => other.map(|(expr, _)| Binding::Expr { expr }),
+                        None
                     }
-                }
+                    other => other.map(|(expr, _)| Binding::Expr { expr }),
+                },
                 _ => self
                     .literal(s, val, &field.ty)
                     .map(|value| Binding::Literal { value }),
@@ -2069,6 +2226,7 @@ fn contract(
     inputs: &[Input],
     rules: &[Rule],
     computes: bool,
+    calls: &[&Extension],
 ) -> Contract {
     let mut ins: BTreeMap<String, String> = inputs
         .iter()
@@ -2120,7 +2278,17 @@ fn contract(
     if computes {
         errors.push("422 OUT_OF_RANGE");
     }
+    if !calls.is_empty() {
+        errors.push("500 EXTENSION_FAILED");
+    }
     errors.sort();
+    let mut effects = effects;
+    for x in calls {
+        effects.push(match x.native() {
+            true => format!("calls:{} isolation=native trust=in_process", x.name),
+            false => format!("calls:{} isolation=wasm", x.name),
+        });
+    }
     Contract {
         transport: format!("POST /api/actions/{name}"),
         inputs: ins,
@@ -2158,6 +2326,11 @@ pub fn build_graph(app: &App) -> Graph {
     node(&app.runtime.id, "runtime");
     node(&app.recovery.id, "recovery");
     node(&app.repair.id, "repair");
+    for x in &app.extensions {
+        node(&x.id, "extension");
+        edge(&x.id, "compiled_into", &backend);
+    }
+    let extension_id = |name: &str| format!("{}/extension/{name}", app.name);
     for e in &app.entities {
         node(&e.id, "entity");
         edge(&e.id, "stored_in", &database);
@@ -2202,6 +2375,9 @@ pub fn build_graph(app: &App) -> Graph {
                     for f in expr.record_fields() {
                         edge(&s.id, "reads_field", &format!("{}/field/{f}", ent.id));
                     }
+                    for x in expr.calls() {
+                        edge(&s.id, "calls", &extension_id(&x));
+                    }
                 }
                 _ => {}
             }
@@ -2214,6 +2390,9 @@ pub fn build_graph(app: &App) -> Graph {
             }
             for f in r.check.record_fields() {
                 edge(&r.id, "reads_field", &format!("{}/field/{f}", ent.id));
+            }
+            for x in r.check.calls() {
+                edge(&r.id, "calls", &extension_id(&x));
             }
         }
         if let Some(i) = &a.id_input {

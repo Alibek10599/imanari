@@ -139,7 +139,7 @@ fn patch_preconditions_and_scope_are_enforced() {
         "set = { completed: true };",
         "set = { completed: false };",
     );
-    let applied = patch::apply_text(&good, "fieldwork.nr", FIXTURE).unwrap();
+    let applied = patch::apply_text(&good, "fieldwork.nr", FIXTURE, &Default::default()).unwrap();
     let cand = compiled(&applied);
     assert_eq!(
         patch::check_scope(&c, &cand, &good.allowed_scope).unwrap(),
@@ -148,7 +148,7 @@ fn patch_preconditions_and_scope_are_enforced() {
 
     let edited = FIXTURE.replace("app fieldwork {", "// a comment-only edit\napp fieldwork {");
     assert_eq!(
-        patch::apply_text(&good, "fieldwork.nr", &edited)
+        patch::apply_text(&good, "fieldwork.nr", &edited, &Default::default())
             .unwrap_err()
             .code,
         "PATCH_STALE"
@@ -166,7 +166,7 @@ fn patch_preconditions_and_scope_are_enforced() {
         let mut p = good.clone();
         p.edits[0].file = file.into();
         assert_eq!(
-            patch::apply_text(&p, "fieldwork.nr", FIXTURE)
+            patch::apply_text(&p, "fieldwork.nr", FIXTURE, &Default::default())
                 .unwrap_err()
                 .code,
             "PATCH_PATH_FORBIDDEN",
@@ -176,7 +176,7 @@ fn patch_preconditions_and_scope_are_enforced() {
 
     let scope = |from: &str, to: &str| {
         let p = set_patch(FIXTURE, &c, from, to);
-        let text = patch::apply_text(&p, "fieldwork.nr", FIXTURE).unwrap();
+        let text = patch::apply_text(&p, "fieldwork.nr", FIXTURE, &Default::default()).unwrap();
         match imanari::compile(&text, "fieldwork.nr") {
             Ok((cand, _)) => {
                 patch::check_scope(&c, &cand, &p.allowed_scope)

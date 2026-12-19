@@ -485,3 +485,57 @@ fn exported_evidence_contains_no_secret_canaries() {
         }
     }
 }
+
+#[test]
+#[cfg_attr(
+    not(target_os = "macos"),
+    ignore = "isolated repair needs the macOS Seatbelt sandbox"
+)]
+fn sandboxed_repair_builds_wasm_extensions_and_extension_edits_stale_the_candidate() {
+    let src = FIXTURE
+        .replace(BUGGY_FROM, BUGGY_TO)
+        .replace(
+            "  action create_task {",
+            "  extension tidy {\n    returns = Text;\n\n    input text {\n      type = Text;\n    }\n  }\n\n  action create_task {",
+        )
+        .replace("title: @input.title,", "title: tidy(@input.title),");
+    let p = write_project("repair-extension", &src);
+    let tidy = p.dir.join("extensions/tidy.rs");
+    std::fs::create_dir_all(tidy.parent().unwrap()).unwrap();
+    let body = "pub fn tidy(text: String) -> String {\n    text.trim().to_string()\n}\n";
+    std::fs::write(&tidy, body).unwrap();
+    let (code, report, _) = nari(&p.dir, &[], &["test"]);
+    assert_eq!(code, 1, "{report}");
+    let (_, list, _) = nari(&p.dir, &[], &["incidents"]);
+    let inc = list["incidents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["kind"] == "test_failure")
+        .unwrap()["incident_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (code, report, err) = nari(&p.dir, &[], &["repair", &inc, "--proposer", "fixture"]);
+    assert_eq!(code, 0, "{err}\n{report}");
+    assert_eq!(report["state"], "Validated", "{report}");
+    let candidate = report["proposal"]["candidate_hash"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    std::fs::write(&tidy, body.replace("trim()", "trim_start()")).unwrap();
+    let (code, stale, _) = nari(
+        &p.dir,
+        &[],
+        &["apply-repair", &inc, "--candidate", &candidate],
+    );
+    assert_eq!(code, 4, "{stale}");
+    assert_eq!(stale["diagnostics"][0]["code"], "PATCH_STALE");
+    std::fs::write(&tidy, body).unwrap();
+    let (code, applied, err) = nari(
+        &p.dir,
+        &[],
+        &["apply-repair", &inc, "--candidate", &candidate],
+    );
+    assert_eq!(code, 0, "{err}\n{applied}");
+}
