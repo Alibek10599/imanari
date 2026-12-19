@@ -180,9 +180,12 @@ pub fn fixture_propose(
             _ => None,
         })
         .ok_or_else(|| format!("{target} has no set binding for '{field}'"))?;
-    if matches!(value.kind, ValueKind::Reference(_)) {
+    if !matches!(
+        value.kind,
+        ValueKind::String(_) | ValueKind::Integer(_) | ValueKind::Bool(_)
+    ) {
         return Err(format!(
-            "binding for '{field}' is a reference, not a literal; no deterministic proposal"
+            "binding for '{field}' is not a literal; no deterministic proposal"
         ));
     }
     let precedent = precedents.iter().find(|p| {

@@ -1,0 +1,13 @@
+{
+  "name": "a counter adds up to its goal and then refuses more",
+  "covers": ["counter/action/create_counter", "counter/action/add"],
+  "steps": [
+    { "as": "a", "action": "create_counter", "input": { "label": "Laps", "goal": 0 }, "expect": { "status": 422, "error": "RULE_FAILED" } },
+    { "as": "a", "action": "create_counter", "input": { "label": "Laps", "goal": 3 }, "expect": { "status": 200, "data": { "count": 0, "reached": false } }, "save": "c" },
+    { "as": "a", "action": "add", "input": { "id": "$c.id", "revision": 1, "by": 2 }, "expect": { "status": 200, "data": { "count": 2, "reached": false, "revision": 2 } } },
+    { "as": "a", "action": "add", "input": { "id": "$c.id", "revision": 2, "by": 2 }, "expect": { "status": 422, "error": "RULE_FAILED" } },
+    { "as": "a", "action": "add", "input": { "id": "$c.id", "revision": 2, "by": 1 }, "expect": { "status": 200, "data": { "count": 3, "reached": true, "revision": 3 } } },
+    { "as": "a", "action": "add", "input": { "id": "$c.id", "revision": 3, "by": 1 }, "expect": { "status": 422, "error": "RULE_FAILED" } },
+    { "as": "b", "action": "add", "input": { "id": "$c.id", "revision": 3, "by": 1 }, "expect": { "status": 404 } }
+  ]
+}

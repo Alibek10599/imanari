@@ -30,7 +30,7 @@ The reference application is Fieldwork: two users can create, list, and complete
 
 1. Production web: real identity adapter, PostgreSQL, migration compatibility, a single deployment adapter, telemetry and staged releases. Delivered in tool version 0.3 (D16–D21 in [decisions](decisions.md)).
 2. Mobile: generated SwiftUI and Kotlin Compose views, shared generated API contracts, native extension boundaries, compatibility with older clients, and explicit offline policies.
-3. Extended language: typed business expressions and trusted native extensions, then durable workflows and external adapters.
+3. Extended language: typed business expressions and trusted native extensions, then durable workflows and external adapters. Typed expressions and `require` rules are implemented (D22); the rest is not.
 4. Adaptive operations: canary deployment, external operational repair, evidence-based recovery selection, and narrowly scoped automatic repair releases.
 
 Do not implement all future releases before making 0.1 usable. Their requirements constrain interfaces; they do not justify speculative frameworks.
@@ -58,14 +58,21 @@ document    = "imanari", string, ";", "app", identifier, "{", entry*, "}" ;
 entry       = property | block ;
 property    = identifier, "=", value, ";" ;
 block       = identifier, identifier, "{", entry*, "}" ;
-value       = string | integer | boolean | symbol | reference | array | object ;
+value       = or ;
+or          = and, ("||", and)* ;
+and         = compare, ("&&", compare)* ;
+compare     = sum, (("==" | "!=" | "<" | "<=" | ">" | ">="), sum)* ;
+sum         = product, (("+" | "-"), product)* ;
+product     = unary, ("*", unary)* ;
+unary       = ("!" | "-"), unary | primary ;
+primary     = string | integer | boolean | symbol | reference | array | object | "(", value, ")" ;
 symbol      = identifier ;
 reference   = "@", identifier, (".", identifier)* ;
 array       = "[", [value, (",", value)*, [","]], "]" ;
 object      = "{", [identifier, ":", value, (",", identifier, ":", value)*, [","]], "}" ;
 ```
 
-Identifiers are ASCII `[A-Za-z_][A-Za-z0-9_]*`. Strings use JSON string escaping. Integers use JSON integer syntax, no fractions/exponents. Booleans are `true`/`false`; they are reserved and cannot name symbols. Whitespace and `//` line comments are ignored outside strings. No interpolation, imports, macros, shell expansion, or executable strings. Duplicate keys, duplicate names in a scope, unknown keys, and unknown blocks are errors. All AST nodes retain byte spans and file paths.
+Identifiers are ASCII `[A-Za-z_][A-Za-z0-9_]*`. Strings use JSON string escaping. Integers use JSON integer syntax, no fractions/exponents. Booleans are `true`/`false`; they are reserved and cannot name symbols. Whitespace and `//` line comments are ignored outside strings. Binary operators associate to the left, and an operator chain counts toward the nesting limit. No interpolation, imports, macros, shell expansion, or executable strings. Duplicate keys, duplicate names in a scope, unknown keys, and unknown blocks are errors. All AST nodes retain byte spans and file paths.
 
 One app file is sufficient in 0.1. Logical graph nodes, not file boundaries, determine context. The parser must impose limits: 1 MiB source, nesting depth 64, and 10,000 declarations. A configurable trusted limit is allowed later; input cannot raise its own limits.
 
@@ -89,7 +96,24 @@ Each action has `kind`, `entity`, and `access = signed_in`. Optional repeated `i
 
 For list actions, `limit` and `after` are reserved transport inputs and cannot be author-defined: limit defaults to 50 and is 1..100; after is an optional canonical UUID. Results sort by id ascending, filter strictly after the cursor, and return `{items, next_cursor}`. The cursor is a position, never permission to see another user's rows. Concurrent inserts may require a refresh to observe; pagination is not a snapshot guarantee.
 
-0.1 has no arbitrary user Rust or JavaScript function bodies. These small operations are the first executable language subset, not the final limit of Imanari. Later native extensions must declare effects; an in-process Rust declaration alone cannot enforce capabilities against malicious code.
+#### Expressions and rules
+
+A `set` value on an insert or update may also be a typed expression ([D22](decisions.md)). Operands are literals, `@input.field`, and, in update actions only, `@record.field`: the stored record as it was read inside the transaction, including `id` and `revision`. `@actor` stays limited to the owner assignment of an insert.
+
+| Operators | Operands | Result |
+| --- | --- | --- |
+| `+`, `-`, `*`, unary `-` | Int | Int |
+| `<`, `<=`, `>`, `>=` | Int | Bool |
+| `==`, `!=` | two values of the same type | Bool |
+| `&&`, `\|\|`, `!` | Bool | Bool |
+
+There are no implicit casts, no division, and no Text operators other than equality. A string literal compared with a UUID must be a canonical UUID. `&&` and `||` evaluate their right side only when needed. Integer arithmetic is checked: a result outside the safe integer range fails the request with `422 OUT_OF_RANGE` and never wraps. The expression's type must equal the field's base type, and a Text result is checked against the field's bounds at runtime.
+
+An insert or update action may contain `require NAME { check = <Bool expression>; message = "..."; }` blocks. `message` is 1 to 200 characters and is returned to the caller. Rules run inside the mutation transaction, in name order, after authentication, input validation and the idempotency lookup, and for updates after the ownership and revision checks. The first rule whose check is false ends the request with `422 RULE_FAILED`, the rule's name and its message; nothing is written and no receipt is stored. A retry of an already committed request returns its receipt without running the rules again. List actions cannot declare rules.
+
+An update that uses an expression or a rule reads the record first, with the same id and owner predicate, and its write still checks id, owner and expected revision atomically, so a value computed from a record that changed in between is never stored.
+
+0.1 has no arbitrary user Rust or JavaScript function bodies. These operations and expressions are the executable language subset, not the final limit of Imanari. Later native extensions must declare effects; an in-process Rust declaration alone cannot enforce capabilities against malicious code.
 
 ### 5.3 Screens
 
@@ -133,9 +157,9 @@ This is a local development convenience, not protection from a hostile user or m
 
 ### Request and data semantics
 
-All actions use `POST /api/actions/<action-name>` with a JSON input object. Mutation requests carry an `Idempotency-Key` header. List requests are read-only even though their transport is POST. Responses are `{data, request_id}` or `{error: {code, message, field?}, request_id}`. Never include database errors, secrets, or stack traces in public error messages.
+All actions use `POST /api/actions/<action-name>` with a JSON input object. Mutation requests carry an `Idempotency-Key` header. List requests are read-only even though their transport is POST. Responses are `{data, request_id}` or `{error: {code, message, field?, rule?}, request_id}`. Never include database errors, secrets, or stack traces in public error messages.
 
-Error mapping: malformed/invalid input→400; missing or invalid session→401; absent or inaccessible record→404; revision or idempotency conflict→409; limit exceeded→429; temporary unavailable→503; internal failure→500. Ownership failures and missing records share the same public result. Do not report operation success until the transaction commits.
+Error mapping: malformed/invalid input→400; missing or invalid session→401; absent or inaccessible record→404; revision or idempotency conflict→409; a failed `require` rule or an out-of-range computed value→422; limit exceeded→429; temporary unavailable→503; internal failure→500. Ownership failures and missing records share the same public result. Do not report operation success until the transaction commits.
 
 Generate parameterized SQL. Author identifiers must pass lexical validation and still be quoted by the backend adapter. Ownership filters must appear inside the actual select/update predicate; client filtering is insufficient. Updates atomically check id, owner, and expected_revision, then increment revision; overflow is an error. Use transactions to combine the operation, revision change, and successful idempotency receipt.
 

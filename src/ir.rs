@@ -1,4 +1,5 @@
 use crate::diag::Span;
+use crate::syntax::{BinaryOp, UnaryOp};
 use serde::Serialize;
 use serde_json::{Value as Json, json};
 use sha2::{Digest, Sha256};
@@ -153,6 +154,89 @@ pub enum Binding {
     Input { input: String },
     ActorId,
     Literal { value: Literal },
+    Expr { expr: Expr },
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(tag = "node", rename_all = "snake_case")]
+pub enum Expr {
+    Literal {
+        value: Literal,
+    },
+    Input {
+        input: String,
+    },
+    Record {
+        field: String,
+    },
+    Unary {
+        op: UnaryOp,
+        arg: Box<Expr>,
+    },
+    Binary {
+        op: BinaryOp,
+        left: Box<Expr>,
+        right: Box<Expr>,
+    },
+}
+
+impl Expr {
+    pub fn visit(&self, f: &mut impl FnMut(&Expr)) {
+        f(self);
+        match self {
+            Expr::Unary { arg, .. } => arg.visit(f),
+            Expr::Binary { left, right, .. } => {
+                left.visit(f);
+                right.visit(f);
+            }
+            _ => {}
+        }
+    }
+
+    pub fn inputs(&self) -> BTreeSet<String> {
+        let mut out = BTreeSet::new();
+        self.visit(&mut |e| {
+            if let Expr::Input { input } = e {
+                out.insert(input.clone());
+            }
+        });
+        out
+    }
+
+    pub fn record_fields(&self) -> BTreeSet<String> {
+        let mut out = BTreeSet::new();
+        self.visit(&mut |e| {
+            if let Expr::Record { field } = e {
+                out.insert(field.clone());
+            }
+        });
+        out
+    }
+
+    pub fn computes(&self) -> bool {
+        let mut found = false;
+        self.visit(&mut |e| {
+            found |= matches!(
+                e,
+                Expr::Unary {
+                    op: UnaryOp::Neg,
+                    ..
+                } | Expr::Binary {
+                    op: BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul,
+                    ..
+                }
+            );
+        });
+        found
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Rule {
+    pub id: String,
+    pub name: String,
+    pub check: Expr,
+    pub message: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -168,6 +252,8 @@ pub struct Contract {
     pub inputs: BTreeMap<String, String>,
     pub output: String,
     pub errors: Vec<String>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub rules: BTreeMap<String, String>,
     pub effects: Vec<String>,
     pub requires_idempotency_key: bool,
 }
@@ -183,12 +269,26 @@ pub struct Action {
     pub id_input: Option<String>,
     pub revision_input: Option<String>,
     pub set: Vec<Assign>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub rules: Vec<Rule>,
     pub contract: Contract,
 }
 
 impl Action {
     pub fn input(&self, name: &str) -> Option<&Input> {
         self.inputs.iter().find(|i| i.name == name)
+    }
+
+    pub fn exprs(&self) -> impl Iterator<Item = &Expr> {
+        let set = self.set.iter().filter_map(|s| match &s.binding {
+            Binding::Expr { expr } => Some(expr),
+            _ => None,
+        });
+        set.chain(self.rules.iter().map(|r| &r.check))
+    }
+
+    pub fn loads_record(&self) -> bool {
+        self.kind == ActionKind::Update && self.exprs().next().is_some()
     }
 }
 

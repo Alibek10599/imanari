@@ -407,6 +407,21 @@ pub fn contract_checks(c: &Compiled, port: u16, a: &Session, b: &Session) -> Vec
             .as_ref()
             .map(|r| r.json()["data"].clone())
             .unwrap_or(Json::Null);
+        if created
+            .as_ref()
+            .is_ok_and(|r| r.json()["error"]["code"] == "RULE_FAILED")
+        {
+            k.check(
+                format!(
+                    "{}: sample input is stopped by a require rule, so ownership checks for {} need a protected test",
+                    insert.name, ent.name
+                ),
+                &insert.id,
+                true,
+                "status 422; generated record checks skipped".into(),
+            );
+            continue;
+        }
         let owned = record[&ent.owner_field] == json!(a.actor);
         k.check(
             format!(

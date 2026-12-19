@@ -196,6 +196,13 @@ pub fn inline(v: &Value) -> String {
             let parts: Vec<String> = items.iter().map(inline).collect();
             format!("[{}]", parts.join(", "))
         }
+        ValueKind::Unary(op, arg) => format!("{}{}", op.symbol(), operand(arg, u8::MAX)),
+        ValueKind::Binary(op, left, right) => format!(
+            "{} {} {}",
+            operand(left, op.precedence()),
+            op.symbol(),
+            operand(right, op.precedence() + 1)
+        ),
         ValueKind::Object(m) if m.is_empty() => "{}".into(),
         ValueKind::Object(m) => {
             let parts: Vec<String> = m
@@ -204,5 +211,12 @@ pub fn inline(v: &Value) -> String {
                 .collect();
             format!("{{ {} }}", parts.join(", "))
         }
+    }
+}
+
+fn operand(v: &Value, min: u8) -> String {
+    match &v.kind {
+        ValueKind::Binary(op, ..) if op.precedence() < min => format!("({})", inline(v)),
+        _ => inline(v),
     }
 }

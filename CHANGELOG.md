@@ -10,6 +10,9 @@ All notable changes to Imanari are documented here. The format follows [Keep a C
 
 ### Added
 
+- Typed expressions. A `set` value can be computed with `+`, `-`, `*`, comparisons, `&&`, `||`, `!` and parentheses over literals, `@input.NAME` and, in update actions, `@record.FIELD` (the stored record, read inside the transaction). Types never convert implicitly, and integer arithmetic that leaves the safe range fails the request with `422 OUT_OF_RANGE`.
+- `require NAME { check = ...; message = "..."; }` rules on insert and update actions. A false check ends the request with `422 RULE_FAILED`, the rule's name and its message, and nothing is written. Rules run after the ownership and revision checks and cannot be edited by the repair pipeline.
+- `examples/counter`, an app that uses both.
 - A language guide, `docs/guide.md`, and a hello-world example in `examples/hello`.
 
 ## [0.3.0] - 2026-11-23

@@ -94,6 +94,7 @@ pub struct ApiError {
     pub code: &'static str,
     pub message: String,
     pub field: Option<String>,
+    pub rule: Option<&'static str>,
 }
 
 impl ApiError {
@@ -103,6 +104,14 @@ impl ApiError {
             code,
             message: message.into(),
             field: None,
+            rule: None,
+        }
+    }
+
+    pub fn rule(rule: &'static str, message: &'static str) -> Self {
+        ApiError {
+            rule: Some(rule),
+            ..ApiError::new(422, "RULE_FAILED", message)
         }
     }
 
@@ -293,6 +302,49 @@ pub fn check_text(name: &str, s: &str, min: usize, max: usize) -> Result<(), Api
         ));
     }
     Ok(())
+}
+
+fn in_range(n: Option<i64>) -> Result<i64, ApiError> {
+    n.filter(|n| (-MAX_SAFE_INT..=MAX_SAFE_INT).contains(n))
+        .ok_or_else(|| {
+            ApiError::new(
+                422,
+                "OUT_OF_RANGE",
+                "a computed value is outside the supported integer range",
+            )
+        })
+}
+
+pub fn int_add(a: i64, b: i64) -> Result<i64, ApiError> {
+    in_range(a.checked_add(b))
+}
+
+pub fn int_sub(a: i64, b: i64) -> Result<i64, ApiError> {
+    in_range(a.checked_sub(b))
+}
+
+pub fn int_mul(a: i64, b: i64) -> Result<i64, ApiError> {
+    in_range(a.checked_mul(b))
+}
+
+pub fn int_neg(a: i64) -> Result<i64, ApiError> {
+    in_range(a.checked_neg())
+}
+
+fn missing_column() -> ApiError {
+    ApiError::new(500, "INTERNAL", "internal error")
+}
+
+pub fn rec_int(rec: &Value, field: &str) -> Result<i64, ApiError> {
+    rec[field].as_i64().ok_or_else(missing_column)
+}
+
+pub fn rec_bool(rec: &Value, field: &str) -> Result<bool, ApiError> {
+    rec[field].as_bool().ok_or_else(missing_column)
+}
+
+pub fn rec_text<'a>(rec: &'a Value, field: &str) -> Result<&'a str, ApiError> {
+    rec[field].as_str().ok_or_else(missing_column)
 }
 
 pub fn input_hash(action: &str, fields: &[(&str, Value)]) -> String {
@@ -801,6 +853,11 @@ impl Ctx {
         Ok(data)
     }
 
+    pub async fn reject(&self, tx: Tx, error: ApiError) -> ApiError {
+        let _ = tx.tx.rollback().await;
+        error
+    }
+
     pub async fn update_miss(
         &self,
         mut tx: Tx,
@@ -852,6 +909,9 @@ fn error_response(e: ApiError, request_id: &str) -> Response {
     let mut err = json!({ "code": e.code, "message": e.message });
     if let Some(f) = e.field {
         err["field"] = Value::String(f);
+    }
+    if let Some(r) = e.rule {
+        err["rule"] = Value::String(r.into());
     }
     json_response(e.status, json!({ "error": err, "request_id": request_id }))
 }
