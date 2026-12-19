@@ -1,6 +1,6 @@
 # Imanari: system language and adaptive runtime
 
-Version: 0.1-draft. Date: 2026-11-23. Status: draft specification. 0.1 and the production-web release (tool version 0.3) are implemented in this repository as a developer preview.
+Version: 0.1-draft. Date: 2026-12-20. Status: draft specification. 0.1, the production-web release (tool version 0.3) and the extended language (tool version 0.4) are implemented in this repository as a developer preview.
 
 ## 1. Product contract
 
@@ -30,7 +30,7 @@ The reference application is Fieldwork: two users can create, list, and complete
 
 1. Production web: real identity adapter, PostgreSQL, migration compatibility, a single deployment adapter, telemetry and staged releases. Delivered in tool version 0.3 (D16–D21 in [decisions](decisions.md)).
 2. Mobile: generated SwiftUI and Kotlin Compose views, shared generated API contracts, native extension boundaries, compatibility with older clients, and explicit offline policies.
-3. Extended language: typed business expressions and trusted native extensions, then durable workflows and external adapters. Typed expressions and `require` rules (D22), pure-function extensions (D23) durable workflows over the app's own actions (D24) and outbound adapters called from workflow steps (D25) are implemented.
+3. Extended language: typed business expressions and trusted native extensions, then durable workflows and external adapters. Typed expressions and `require` rules (D22), pure-function extensions (D23), durable workflows over the app's own actions (D24) and outbound adapters called from workflow steps (D25) are implemented. Delivered in tool version 0.4.
 4. Adaptive operations: canary deployment, external operational repair, evidence-based recovery selection, and narrowly scoped automatic repair releases.
 
 Do not implement all future releases before making 0.1 usable. Their requirements constrain interfaces; they do not justify speculative frameworks.

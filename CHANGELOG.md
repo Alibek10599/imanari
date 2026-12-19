@@ -4,6 +4,8 @@ All notable changes to Imanari are documented here. The format follows [Keep a C
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-20
+
 ### Changed
 
 - Source files now use the `.nr` extension instead of `.nari`. Rename existing sources; the `nari` command and the `.nari/` build directory keep their names.
@@ -64,7 +66,8 @@ All notable changes to Imanari are documented here. The format follows [Keep a C
 - Prebuilt `frame` binaries for macOS (Apple silicon) and Linux (x86_64 and arm64). The CLI bundles `frame-runtime`, so generated apps do not need a source checkout.
 - CLI commands: `init`, `fmt`, `check`, `build`, `dev`, `test`, `context`, `diff`, `status`, `incidents`, `repair`, `apply-repair` and `bench`. `plan` and `release` fail as unsupported.
 
-[Unreleased]: https://github.com/Alibek10599/imanari/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/Alibek10599/imanari/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/Alibek10599/imanari/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/Alibek10599/imanari/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/Alibek10599/imanari/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/Alibek10599/imanari/releases/tag/v0.1.0
