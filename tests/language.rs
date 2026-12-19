@@ -370,12 +370,9 @@ fn rejects_invalid_programs_with_useful_spans() {
             Some("delete"),
         ),
         (
-            mutate(
-                "runtime local {",
-                "workflow nightly {}\n\n  runtime local {",
-            ),
+            mutate("runtime local {", "adapter billing {}\n\n  runtime local {"),
             "E_UNSUPPORTED_FEATURE",
-            Some("workflow"),
+            Some("adapter"),
         ),
         (
             mutate(

@@ -1,0 +1,11 @@
+{
+  "name": "a chore is finished once, by its owner, and a done chore is never flagged",
+  "covers": ["chores/action/add_chore", "chores/action/finish", "chores/action/remind"],
+  "steps": [
+    { "as": "a", "action": "add_chore", "input": { "title": "Water the plants" }, "expect": { "status": 200, "data": { "title": "Water the plants", "done": false, "reminded": false, "revision": 1 } }, "save": "c" },
+    { "as": "b", "action": "finish", "input": { "id": "$c.id", "revision": 1 }, "expect": { "status": 404 } },
+    { "as": "a", "action": "finish", "input": { "id": "$c.id", "revision": 1 }, "expect": { "status": 200, "data": { "done": true, "revision": 2 } } },
+    { "as": "a", "action": "finish", "input": { "id": "$c.id", "revision": 1 }, "expect": { "status": 409 } },
+    { "as": "a", "action": "remind", "input": { "id": "$c.id", "revision": 2 }, "expect": { "status": 422, "error": "RULE_FAILED" } }
+  ]
+}

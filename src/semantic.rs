@@ -4,7 +4,6 @@ use crate::syntax::{BinaryOp, Block, Document, Entry, Property, UnaryOp, Value, 
 use std::collections::{BTreeMap, BTreeSet};
 
 const UNSUPPORTED_BLOCKS: &[&str] = &[
-    "workflow",
     "effect",
     "adapter",
     "function",
@@ -45,6 +44,8 @@ const RUST_KEYWORDS: &[&str] = &[
     "use", "virtual", "where", "while", "yield",
 ];
 const MAX_EXTENSION_INPUTS: usize = 16;
+const MAX_WORKFLOW_STEPS: usize = 32;
+const MAX_WAIT_SECONDS: i64 = 31_536_000;
 const BASE_TYPES: &[&str] = &["Text", "Bool", "UUID", "Int"];
 const LATER_TYPES: &[&str] = &["Float", "Decimal", "Date", "DateTime", "Json", "Bytes"];
 
@@ -102,6 +103,7 @@ struct Checker<'a> {
 struct Env<'e> {
     inputs: &'e [Input],
     record: Option<&'e Entity>,
+    record_root: &'static str,
     extensions: &'e [Extension],
 }
 
@@ -371,6 +373,7 @@ impl<'a> Checker<'a> {
                 "entity",
                 "extension",
                 "action",
+                "workflow",
                 "screen",
                 "runtime",
                 "recovery",
@@ -418,6 +421,17 @@ impl<'a> Checker<'a> {
         actions.sort_by(|a, b| a.name.cmp(&b.name));
         let action_blocks: BTreeSet<&str> =
             top.blocks("action").map(|b| b.name.name.as_str()).collect();
+        let mut workflows: Vec<Workflow> = top
+            .blocks("workflow")
+            .filter_map(|b| self.workflow(b, &actions, &action_blocks, &entities, &extensions))
+            .collect();
+        workflows.sort_by(|a, b| a.name.cmp(&b.name));
+        self.workflow_cycles(&workflows);
+        for w in &workflows {
+            if let Some(a) = actions.iter_mut().find(|a| a.name == w.on) {
+                a.contract.effects.push(format!("starts:{}", w.name));
+            }
+        }
         let mut screens = Vec::new();
         let mut routes: BTreeMap<String, Span> = BTreeMap::new();
         for b in top.blocks("screen") {
@@ -449,6 +463,7 @@ impl<'a> Checker<'a> {
             entities,
             extensions,
             actions,
+            workflows,
             screens,
             runtime: runtime?,
             recovery: recovery?,
@@ -920,20 +935,31 @@ impl<'a> Checker<'a> {
                         }
                         None => ("E_UNRESOLVED", format!("unknown input '{name}'")),
                     },
-                    ["record", name] => match env.record.map(|e| (e, e.any_field(name))) {
-                        Some((_, Some(f))) => {
-                            let field = f.name.clone();
-                            return Some((Expr::Record { field }, f.ty.base()));
+                    [root, name] if *root == env.record_root => {
+                        match env.record.map(|e| (e, e.any_field(name))) {
+                            Some((_, Some(f))) => {
+                                let field = f.name.clone();
+                                return Some((Expr::Record { field }, f.ty.base()));
+                            }
+                            Some((e, None)) => (
+                                "E_UNKNOWN_FIELD",
+                                format!("entity {} has no field '{name}'", e.name),
+                            ),
+                            None => (
+                                "E_REFERENCE_SCOPE",
+                                "@record is only valid in update actions".to_string(),
+                            ),
                         }
-                        Some((e, None)) => (
-                            "E_UNKNOWN_FIELD",
-                            format!("entity {} has no field '{name}'", e.name),
-                        ),
-                        None => (
-                            "E_REFERENCE_SCOPE",
-                            "@record is only valid in update actions".to_string(),
-                        ),
-                    },
+                    }
+                    ["record", ..] => (
+                        "E_REFERENCE_SCOPE",
+                        "workflows read the record their trigger committed as @event, not @record"
+                            .to_string(),
+                    ),
+                    ["event", ..] => (
+                        "E_REFERENCE_SCOPE",
+                        "@event is only valid in workflow step arguments".to_string(),
+                    ),
                     ["actor", ..] => (
                         "E_REFERENCE_SCOPE",
                         "@actor.id may only assign the owner field of an insert".to_string(),
@@ -1293,6 +1319,7 @@ impl<'a> Checker<'a> {
         let env = Env {
             inputs: &inputs,
             record: (kind == ActionKind::Update).then_some(entity),
+            record_root: "record",
             extensions,
         };
         let rules = match self.rules(&s, kind, &env, &mut used) {
@@ -1405,6 +1432,7 @@ impl<'a> Checker<'a> {
             let env = Env {
                 inputs,
                 record: (kind == ActionKind::Update).then_some(entity),
+                record_root: "record",
                 extensions,
             };
             let binding = match &val.kind {
@@ -1643,19 +1671,25 @@ impl<'a> Checker<'a> {
         &mut self,
         s: &Scope<'a>,
         key: &str,
-        kind: ActionKind,
+        kinds: &[ActionKind],
         actions: &'b [Action],
         action_blocks: &BTreeSet<&str>,
     ) -> Option<&'b Action> {
         let (name, span) = self.symbol(s, key)?;
         match actions.iter().find(|a| a.name == name) {
-            Some(a) if a.kind == kind => Some(a),
+            Some(a) if kinds.contains(&a.kind) => Some(a),
             Some(a) => {
+                let wanted: Vec<&str> = kinds.iter().map(|k| k.as_str()).collect();
                 self.err(
                     "E_KIND",
                     format!(
-                        "{key} '{name}' must reference a {} action, not {}",
-                        kind.as_str(),
+                        "{key} '{name}' must reference {} {} action, not {}",
+                        if kinds.len() == 1 && kinds[0] == ActionKind::Insert {
+                            "an"
+                        } else {
+                            "a"
+                        },
+                        wanted.join(" or "),
                         a.kind.as_str()
                     ),
                     span,
@@ -1677,6 +1711,234 @@ impl<'a> Checker<'a> {
         }
     }
 
+    fn workflow(
+        &mut self,
+        b: &'a Block,
+        actions: &[Action],
+        action_blocks: &BTreeSet<&str>,
+        entities: &[Entity],
+        extensions: &[Extension],
+    ) -> Option<Workflow> {
+        let name = b.name.name.as_str();
+        let id = self.id(&["workflow", name]);
+        let s = self.scope(id.clone(), b.span, &b.entries, &["on"], &["step"], false);
+        let mutating = [ActionKind::Insert, ActionKind::Update];
+        let trigger = self.resolve_action(&s, "on", &mutating, actions, action_blocks);
+        let event = trigger.and_then(|a| entities.iter().find(|e| e.name == a.entity));
+        let blocks: Vec<&Block> = s.blocks("step").collect();
+        let mut ok = true;
+        if blocks.is_empty() {
+            self.err(
+                "E_MISSING_BLOCK",
+                "a workflow needs at least one step",
+                b.name.span,
+                &id,
+            );
+            ok = false;
+        }
+        if blocks.len() > MAX_WORKFLOW_STEPS {
+            self.err(
+                "E_LIMIT",
+                format!("a workflow has at most {MAX_WORKFLOW_STEPS} steps"),
+                b.name.span,
+                &id,
+            );
+            ok = false;
+        }
+        let mut steps = Vec::new();
+        for sb in blocks {
+            let sname = sb.name.name.as_str();
+            let sid = format!("{id}/step/{sname}");
+            let ss = self.scope(
+                sid.clone(),
+                sb.span,
+                &sb.entries,
+                &["wait_seconds", "run", "arguments"],
+                &[],
+                false,
+            );
+            let kind = match (
+                ss.props.contains_key("wait_seconds"),
+                ss.props.contains_key("run"),
+            ) {
+                (true, false) => {
+                    if let Some(p) = ss.props.get("arguments") {
+                        self.err(
+                            "E_UNKNOWN_PROPERTY",
+                            "'arguments' belongs to a step that runs an action",
+                            p.key.span,
+                            &sid,
+                        );
+                        None
+                    } else {
+                        self.int(&ss, "wait_seconds", 1, MAX_WAIT_SECONDS)
+                            .map(|seconds| StepKind::Wait { seconds })
+                    }
+                }
+                (false, true) => {
+                    let target = self.resolve_action(&ss, "run", &mutating, actions, action_blocks);
+                    match (target, event) {
+                        (Some(target), Some(event)) => self
+                            .step_arguments(&ss, target, event, extensions)
+                            .map(|arguments| StepKind::Run {
+                                action: target.name.clone(),
+                                arguments,
+                            }),
+                        _ => None,
+                    }
+                }
+                (true, true) => {
+                    self.err(
+                        "E_STEP",
+                        "a step either waits or runs an action, not both",
+                        sb.name.span,
+                        &sid,
+                    );
+                    None
+                }
+                (false, false) => {
+                    self.err(
+                        "E_MISSING_PROPERTY",
+                        "a step needs wait_seconds or run",
+                        sb.name.span,
+                        &sid,
+                    );
+                    None
+                }
+            };
+            match kind {
+                Some(kind) => steps.push(Step {
+                    id: sid,
+                    name: sname.into(),
+                    kind,
+                }),
+                None => ok = false,
+            }
+        }
+        if let Some(last) = steps
+            .last()
+            .filter(|s| matches!(s.kind, StepKind::Wait { .. }))
+        {
+            self.err(
+                "E_STEP",
+                "a workflow cannot end with a wait step",
+                self.spans[&last.id],
+                &last.id,
+            );
+            ok = false;
+        }
+        let trigger = trigger?;
+        ok.then(|| {
+            Workflow {
+                id,
+                name: name.into(),
+                on: trigger.name.clone(),
+                steps,
+                version: String::new(),
+            }
+            .versioned()
+        })
+    }
+
+    fn step_arguments(
+        &mut self,
+        s: &Scope<'a>,
+        target: &Action,
+        event: &Entity,
+        extensions: &[Extension],
+    ) -> Option<Vec<StepArgument>> {
+        let v = self.require(s, "arguments")?;
+        let ValueKind::Object(members) = &v.kind else {
+            self.type_err(s, v, "an object of action inputs");
+            return None;
+        };
+        let env = Env {
+            inputs: &[],
+            record: Some(event),
+            record_root: "event",
+            extensions,
+        };
+        let mut ok = true;
+        let mut out = Vec::new();
+        for (key, val) in members {
+            let Some(input) = target.input(&key.name) else {
+                self.err(
+                    "E_UNRESOLVED",
+                    format!("action '{}' has no input '{}'", target.name, key.name),
+                    key.span,
+                    &s.id,
+                );
+                ok = false;
+                continue;
+            };
+            let want = input.ty.base();
+            let hint = (want == "UUID").then_some("UUID");
+            match self.expr(s, val, &env, hint, &mut BTreeSet::new()) {
+                Some((expr, ty)) if ty == want => out.push(StepArgument {
+                    input: input.name.clone(),
+                    expr,
+                }),
+                Some((_, ty)) => {
+                    self.err(
+                        "E_TYPE",
+                        format!(
+                            "argument is {ty} but input '{}' of '{}' is {want} (no implicit casts)",
+                            input.name, target.name
+                        ),
+                        val.span,
+                        &s.id,
+                    );
+                    ok = false;
+                }
+                None => ok = false,
+            }
+        }
+        for i in &target.inputs {
+            if !members.iter().any(|(k, _)| k.name == i.name) {
+                self.err(
+                    "E_MISSING_ARGUMENT",
+                    format!("step must pass input '{}' of '{}'", i.name, target.name),
+                    v.span,
+                    &s.id,
+                );
+                ok = false;
+            }
+        }
+        out.sort_by(|a, b| a.input.cmp(&b.input));
+        ok.then_some(out)
+    }
+
+    fn workflow_cycles(&mut self, workflows: &[Workflow]) {
+        let next = |action: &str| -> Vec<&str> {
+            workflows
+                .iter()
+                .filter(|w| w.on == action)
+                .flat_map(|w| w.runs().map(|(_, a, _)| a))
+                .collect()
+        };
+        for w in workflows {
+            let mut seen: BTreeSet<&str> = BTreeSet::new();
+            let mut queue: Vec<&str> = w.runs().map(|(_, a, _)| a).collect();
+            while let Some(a) = queue.pop() {
+                if a == w.on {
+                    self.err(
+                        "E_CYCLE",
+                        format!(
+                            "workflow '{}' can start itself again: a step leads back to '{}'",
+                            w.name, w.on
+                        ),
+                        self.spans[&format!("{}#on", w.id)],
+                        &w.id,
+                    );
+                    break;
+                }
+                if seen.insert(a) {
+                    queue.extend(next(a));
+                }
+            }
+        }
+    }
+
     fn form(
         &mut self,
         screen: &str,
@@ -1693,7 +1955,8 @@ impl<'a> Checker<'a> {
             &["input"],
             false,
         );
-        let action = self.resolve_action(&s, "submit", ActionKind::Insert, actions, action_blocks);
+        let action =
+            self.resolve_action(&s, "submit", &[ActionKind::Insert], actions, action_blocks);
         let mut inputs = Vec::new();
         let mut ok = true;
         for ib in s.blocks("input") {
@@ -1857,7 +2120,8 @@ impl<'a> Checker<'a> {
             false,
         );
         let label = self.string(&s, "label", true);
-        let action = self.resolve_action(&s, "action", ActionKind::Update, actions, action_blocks);
+        let action =
+            self.resolve_action(&s, "action", &[ActionKind::Update], actions, action_blocks);
         let args_value = self.require(&s, "arguments");
         let action = action?;
         if action.entity != entity.name {
@@ -2403,6 +2667,36 @@ pub fn build_graph(app: &App) -> Graph {
         }
     }
     let action_id = |name: &str| format!("{}/action/{name}", app.name);
+    for w in &app.workflows {
+        node(&w.id, "workflow");
+        edge(&w.id, "compiled_into", &backend);
+        edge(&action_id(&w.on), "starts", &w.id);
+        let event = app
+            .action(&w.on)
+            .map(|a| format!("{}/entity/{}", app.name, a.entity))
+            .unwrap_or_default();
+        for step in &w.steps {
+            node(&step.id, "step");
+            edge(&w.id, "has_step", &step.id);
+            let StepKind::Run { action, arguments } = &step.kind else {
+                continue;
+            };
+            edge(&step.id, "runs", &action_id(action));
+            for arg in arguments {
+                edge(
+                    &step.id,
+                    "binds",
+                    &format!("{}/input/{}", action_id(action), arg.input),
+                );
+                for f in arg.expr.record_fields() {
+                    edge(&step.id, "reads_field", &format!("{event}/field/{f}"));
+                }
+                for x in arg.expr.calls() {
+                    edge(&step.id, "calls", &extension_id(&x));
+                }
+            }
+        }
+    }
     for s in &app.screens {
         node(&s.id, "screen");
         edge(&s.id, "compiled_into", &web);

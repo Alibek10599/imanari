@@ -57,6 +57,23 @@ pub struct ActionSpec {
     pub handler: Handler,
 }
 
+pub type StepArguments = fn(&Value) -> Result<Map<String, Value>, ApiError>;
+
+pub enum Step {
+    Wait(i64),
+    Run {
+        action: &'static str,
+        arguments: StepArguments,
+    },
+}
+
+pub struct WorkflowSpec {
+    pub name: &'static str,
+    pub on: &'static str,
+    pub version: &'static str,
+    pub steps: &'static [Step],
+}
+
 pub struct Asset {
     pub path: &'static str,
     pub content_type: &'static str,
@@ -86,6 +103,7 @@ pub struct AppSpec {
     pub index_html: &'static str,
     pub assets: &'static [Asset],
     pub actions: &'static [ActionSpec],
+    pub workflows: &'static [WorkflowSpec],
 }
 
 #[derive(Debug)]
@@ -891,6 +909,208 @@ impl Telemetry {
     }
 }
 
+const WORKFLOW_POLL: Duration = Duration::from_millis(250);
+const WORKFLOW_BATCH: i64 = 32;
+const WORKFLOW_MAX_ATTEMPTS: i64 = 5;
+const WORKFLOW_COLS: Cols<'static> = &[
+    ("id", Col::Text),
+    ("version", Col::Text),
+    ("actor", Col::Text),
+    ("event", Col::Text),
+    ("step", Col::Int),
+    ("attempts", Col::Int),
+    ("lease_ms", Col::Int),
+];
+
+enum StepOutcome {
+    Next(i64),
+    Retry(String),
+    Failed(String),
+}
+
+async fn run_workflows(app: Arc<Shared>) {
+    if app.spec.workflows.is_empty() {
+        return;
+    }
+    let mut stop = app.shutdown.subscribe();
+    loop {
+        let worked = match workflow_tick(&app).await {
+            Ok(n) => n > 0,
+            Err(e) => {
+                log(&format!("workflow runner: {e}"));
+                false
+            }
+        };
+        if *stop.borrow() {
+            return;
+        }
+        if !worked {
+            tokio::select! {
+                _ = tokio::time::sleep(WORKFLOW_POLL) => {}
+                _ = stop.wait_for(|v| *v) => return,
+            }
+        }
+    }
+}
+
+async fn workflow_tick(app: &Arc<Shared>) -> Result<usize, sqlx::Error> {
+    let now = now_ms();
+    let versions: Vec<String> = (0..app.spec.workflows.len())
+        .map(|i| format!("${}", i + 2))
+        .collect();
+    let sql = format!(
+        "SELECT \"id\", \"version\", \"actor\", \"event\", \"step\", \"attempts\", \"lease_ms\" FROM \"_nari_workflows\" WHERE \"state\" = 'running' AND \"due_ms\" <= $1 AND \"lease_ms\" <= $1 AND \"version\" IN ({}) ORDER BY \"due_ms\" ASC LIMIT {WORKFLOW_BATCH}",
+        versions.join(", ")
+    );
+    let mut args: Vec<Arg> = vec![now.into()];
+    args.extend(app.spec.workflows.iter().map(|w| Arg::from(w.version)));
+    let rows = app.db.fetch_all(&sql, &args, WORKFLOW_COLS).await?;
+    let lease_ms = i64::try_from(app.spec.request_timeout_ms).unwrap_or(30_000) * 2 + 5_000;
+    let mut advanced = 0;
+    for row in rows {
+        let text = |k: &str| row[k].as_str().unwrap_or_default().to_string();
+        let int = |k: &str| row[k].as_i64().unwrap_or_default();
+        let (id, version) = (text("id"), text("version"));
+        let Some(w) = app.spec.workflows.iter().find(|w| w.version == version) else {
+            continue;
+        };
+        let claimed = app
+            .db
+            .execute(
+                "UPDATE \"_nari_workflows\" SET \"lease_ms\" = $1 WHERE \"id\" = $2 AND \"lease_ms\" = $3 AND \"state\" = 'running'",
+                &[(now_ms() + lease_ms).into(), id.clone().into(), int("lease_ms").into()],
+            )
+            .await?;
+        if claimed != 1 {
+            continue;
+        }
+        let step = int("step");
+        let attempts = int("attempts");
+        let outcome = run_step(app, w, &id, &text("actor"), &text("event"), step).await;
+        let now = now_ms();
+        let last = usize::try_from(step + 1).is_ok_and(|n| n >= w.steps.len());
+        let (sql, args): (&str, Vec<Arg>) = match outcome {
+            StepOutcome::Next(_) if last => (
+                "UPDATE \"_nari_workflows\" SET \"step\" = $1, \"state\" = 'done', \"attempts\" = 0, \"lease_ms\" = 0, \"updated_ms\" = $2 WHERE \"id\" = $3",
+                vec![(step + 1).into(), now.into(), id.clone().into()],
+            ),
+            StepOutcome::Next(due) => (
+                "UPDATE \"_nari_workflows\" SET \"step\" = $1, \"due_ms\" = $2, \"attempts\" = 0, \"lease_ms\" = 0, \"updated_ms\" = $3 WHERE \"id\" = $4",
+                vec![(step + 1).into(), due.into(), now.into(), id.clone().into()],
+            ),
+            StepOutcome::Retry(code) if attempts + 1 < WORKFLOW_MAX_ATTEMPTS => (
+                "UPDATE \"_nari_workflows\" SET \"attempts\" = $1, \"due_ms\" = $2, \"error\" = $3, \"lease_ms\" = 0, \"updated_ms\" = $4 WHERE \"id\" = $5",
+                vec![
+                    (attempts + 1).into(),
+                    (now + 1000 * (1 << attempts.min(10))).into(),
+                    code.into(),
+                    now.into(),
+                    id.clone().into(),
+                ],
+            ),
+            StepOutcome::Retry(code) | StepOutcome::Failed(code) => {
+                log(&format!(
+                    "workflow {} instance {id} failed at step {step}: {code}",
+                    w.name
+                ));
+                (
+                    "UPDATE \"_nari_workflows\" SET \"state\" = 'failed', \"error\" = $1, \"lease_ms\" = 0, \"updated_ms\" = $2 WHERE \"id\" = $3",
+                    vec![code.into(), now.into(), id.clone().into()],
+                )
+            }
+        };
+        app.db.execute(sql, &args).await?;
+        advanced += 1;
+    }
+    Ok(advanced)
+}
+
+async fn run_step(
+    app: &Arc<Shared>,
+    w: &WorkflowSpec,
+    id: &str,
+    actor: &str,
+    event: &str,
+    step: i64,
+) -> StepOutcome {
+    let index = usize::try_from(step).unwrap_or(usize::MAX);
+    let (action, arguments) = match w.steps.get(index) {
+        Some(Step::Wait(seconds)) => return StepOutcome::Next(now_ms() + seconds * 1000),
+        Some(Step::Run { action, arguments }) => (*action, arguments),
+        None => return StepOutcome::Next(now_ms()),
+    };
+    let Some(spec) = app.spec.actions.iter().find(|a| a.name == action) else {
+        return StepOutcome::Failed("UNKNOWN_ACTION".into());
+    };
+    let Ok(event) = serde_json::from_str::<Value>(event) else {
+        return StepOutcome::Failed("INTERNAL".into());
+    };
+    let map = match arguments(&event) {
+        Ok(map) => map,
+        Err(e) if e.status >= 500 => return StepOutcome::Retry(e.code.into()),
+        Err(e) => return StepOutcome::Failed(e.code.into()),
+    };
+    let ctx = Ctx {
+        shared: app.clone(),
+        actor: actor.to_string(),
+        action: spec.name,
+        key: Some(format!("workflow {id} {step}")),
+    };
+    let started = Instant::now();
+    let timeout = Duration::from_millis(app.spec.request_timeout_ms);
+    let result = tokio::time::timeout(timeout, (spec.handler)(ctx, Input { map })).await;
+    let status = match &result {
+        Ok(Ok(_)) => 200,
+        Ok(Err(e)) => e.status,
+        Err(_) => 503,
+    };
+    app.telemetry.record(spec.name, status, started.elapsed());
+    match result {
+        Ok(Ok(_)) => StepOutcome::Next(now_ms()),
+        Ok(Err(e)) if e.status < 500 => StepOutcome::Failed(e.code.into()),
+        Ok(Err(e)) => StepOutcome::Retry(e.code.into()),
+        Err(_) => StepOutcome::Retry("TIMEOUT".into()),
+    }
+}
+
+async fn workflow_counts(app: &Shared) -> Option<Value> {
+    if app.spec.workflows.is_empty() {
+        return None;
+    }
+    let rows = app
+        .db
+        .fetch_all(
+            "SELECT \"version\", \"state\", count(*) FROM \"_nari_workflows\" GROUP BY \"version\", \"state\"",
+            &[],
+            &[("version", Col::Text), ("state", Col::Text), ("n", Col::Int)],
+        )
+        .await
+        .ok()?;
+    let mut out = Map::new();
+    for w in app.spec.workflows {
+        out.insert(
+            w.name.into(),
+            json!({ "running": 0, "done": 0, "failed": 0 }),
+        );
+    }
+    let mut other = 0;
+    for r in rows {
+        let n = r["n"].as_i64().unwrap_or_default();
+        let state = r["state"].as_str().unwrap_or_default();
+        match app
+            .spec
+            .workflows
+            .iter()
+            .find(|w| Some(w.version) == r["version"].as_str())
+        {
+            Some(w) => out[w.name][state] = json!(n),
+            None if state == "running" => other += n,
+            None => {}
+        }
+    }
+    Some(json!({ "current": out, "running_other_versions": other }))
+}
+
 async fn drain_telemetry(
     mut rx: mpsc::Receiver<Event>,
     stats: Arc<Mutex<BTreeMap<&'static str, ActionStats>>>,
@@ -1008,6 +1228,28 @@ impl Ctx {
 
     pub async fn commit_mutation(&self, mut tx: Tx, data: Value) -> Result<Value, ApiError> {
         let key = self.key.as_deref().unwrap_or_default();
+        for w in self
+            .shared
+            .spec
+            .workflows
+            .iter()
+            .filter(|w| w.on == self.action)
+        {
+            let now = now_ms();
+            tx.tx
+                .execute(
+                    "INSERT INTO \"_nari_workflows\" (\"id\", \"workflow\", \"version\", \"actor\", \"event\", \"step\", \"state\", \"attempts\", \"due_ms\", \"lease_ms\", \"error\", \"created_ms\", \"updated_ms\") VALUES ($1, $2, $3, $4, $5, 0, 'running', 0, $6, 0, '', $6, $6)",
+                    &[
+                        new_uuid().into(),
+                        w.name.into(),
+                        w.version.into(),
+                        self.actor().into(),
+                        data.to_string().into(),
+                        now.into(),
+                    ],
+                )
+                .await?;
+        }
         tx.tx
             .execute(
                 "INSERT INTO \"_nari_receipts\" (\"actor\", \"action\", \"key\", \"input_sha256\", \"response\", \"created_ms\") VALUES ($1, $2, $3, $4, $5, $6)",
@@ -1743,6 +1985,9 @@ async fn metrics_route(State(app): State<Arc<Shared>>, headers: HeaderMap) -> Re
         ));
     }
     let mut data = app.telemetry.snapshot();
+    if let Some(w) = workflow_counts(&app).await {
+        data["workflows"] = w;
+    }
     data["schema"] = json!("nari-metrics/0.1");
     data["instance"] = json!(app.instance);
     data["source_sha256"] = json!(app.spec.source_sha256);
@@ -2380,6 +2625,17 @@ async fn connect(target: &DbTarget) -> Result<(Pool, bool), OpenError> {
     }
 }
 
+fn workflows_ddl(d: Dialect) -> [String; 2] {
+    let int = int_type(d);
+    [
+        format!(
+            "CREATE TABLE IF NOT EXISTS \"_nari_workflows\" (\"id\" TEXT PRIMARY KEY NOT NULL, \"workflow\" TEXT NOT NULL, \"version\" TEXT NOT NULL, \"actor\" TEXT NOT NULL, \"event\" TEXT NOT NULL, \"step\" {int} NOT NULL, \"state\" TEXT NOT NULL, \"attempts\" {int} NOT NULL, \"due_ms\" {int} NOT NULL, \"lease_ms\" {int} NOT NULL, \"error\" TEXT NOT NULL, \"created_ms\" {int} NOT NULL, \"updated_ms\" {int} NOT NULL){}",
+            strict(d)
+        ),
+        "CREATE INDEX IF NOT EXISTS \"_nari_workflows_due\" ON \"_nari_workflows\" (\"state\", \"due_ms\")".into(),
+    ]
+}
+
 fn sessions_ddl(d: Dialect) -> String {
     format!(
         "CREATE TABLE IF NOT EXISTS \"_nari_sessions\" (\"token_sha256\" TEXT PRIMARY KEY NOT NULL, \"actor\" TEXT NOT NULL, \"label\" TEXT NOT NULL, \"csrf\" TEXT NOT NULL, \"expires_ms\" {} NOT NULL){}",
@@ -2430,6 +2686,9 @@ pub async fn open_database(spec: &AppSpec, target: &DbTarget) -> Result<Pool, Op
         tx.execute(&format!("CREATE TABLE \"_nari_meta\" (\"key\" TEXT PRIMARY KEY NOT NULL, \"value\" TEXT NOT NULL){strict}"), &[])
             .await?;
         tx.execute(&sessions_ddl(d), &[]).await?;
+        for stmt in workflows_ddl(d) {
+            tx.execute(&stmt, &[]).await?;
+        }
         tx.execute(&format!("CREATE TABLE \"_nari_receipts\" (\"actor\" TEXT NOT NULL, \"action\" TEXT NOT NULL, \"key\" TEXT NOT NULL, \"input_sha256\" TEXT NOT NULL, \"response\" TEXT NOT NULL, \"created_ms\" {int} NOT NULL, PRIMARY KEY (\"actor\", \"action\", \"key\")){strict}"), &[])
             .await?;
         for stmt in shapes.iter().flat_map(|e| entity_ddl(e, d)) {
@@ -2448,6 +2707,9 @@ pub async fn open_database(spec: &AppSpec, target: &DbTarget) -> Result<Pool, Op
         return Ok(pool);
     }
     tx.execute(&sessions_ddl(d), &[]).await?;
+    for stmt in workflows_ddl(d) {
+        tx.execute(&stmt, &[]).await?;
+    }
     let meta_sql = "SELECT \"value\" FROM \"_nari_meta\" WHERE \"key\" = $1";
     let Some(stored) = tx.text(meta_sql, &["schema_fingerprint".into()]).await? else {
         return Err(OpenError::MigrationRequired(
@@ -2696,6 +2958,7 @@ async fn serve(spec: &'static AppSpec) -> ExitCode {
             .route("/_nari/callback", get(callback_route));
     }
     let router = router.with_state(shared.clone());
+    tokio::spawn(run_workflows(shared.clone()));
     if cfg.supervised {
         let stop = shared.shutdown.clone();
         tokio::spawn(async move {

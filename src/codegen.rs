@@ -1,6 +1,6 @@
 use crate::ir::{
     self, Action, ActionKind, App, Assign, Binding, Compiled, Entity, Expr, Extension, Field,
-    Literal, Type,
+    Literal, StepKind, Type, Workflow,
 };
 use crate::syntax::{BinaryOp, UnaryOp};
 use imanari_runtime as rt;
@@ -654,6 +654,37 @@ fn action_fn(e: &mut Emitter, idx: usize, app: &App, a: &Action, ent_idx: usize)
     e.line(0, "}");
 }
 
+fn workflow_fns(e: &mut Emitter, wi: usize, app: &App, w: &Workflow) {
+    let trigger = app.action(&w.on).expect("validated trigger");
+    let ent = app.action_entity(trigger);
+    for (si, step) in w.steps.iter().enumerate() {
+        let StepKind::Run { arguments, .. } = &step.kind else {
+            continue;
+        };
+        e.line(0, "#[allow(unused_variables)]");
+        e.line(
+            0,
+            &format!(
+                "fn wf_{wi}_{si}(rec: &Json) -> Result<rt::serde_json::Map<String, Json>, rt::ApiError> {{"
+            ),
+        );
+        e.line(1, "let mut m = rt::serde_json::Map::new();");
+        for arg in arguments {
+            e.line(
+                1,
+                &format!(
+                    "m.insert({}.into(), Json::from({}));",
+                    rs(&arg.input),
+                    expr_rs(&arg.expr, trigger, ent, &Vars::new())
+                ),
+            );
+        }
+        e.line(1, "Ok(m)");
+        e.line(0, "}");
+        e.line(0, "");
+    }
+}
+
 pub fn rust_main(c: &Compiled, fingerprint: &str) -> (String, Vec<Region>) {
     let app = &c.app;
     let mut e = Emitter {
@@ -691,6 +722,9 @@ pub fn rust_main(c: &Compiled, fingerprint: &str) -> (String, Vec<Region>) {
             .expect("validated entity");
         e.region(&a.id, |e| action_fn(e, i, app, a, ent_idx));
         e.line(0, "");
+    }
+    for (wi, w) in app.workflows.iter().enumerate() {
+        e.region(&w.id, |e| workflow_fns(e, wi, app, w));
     }
     e.region(&app.runtime.id, |e| {
         e.line(0, "static SPEC: rt::AppSpec = rt::AppSpec {");
@@ -756,6 +790,32 @@ pub fn rust_main(c: &Compiled, fingerprint: &str) -> (String, Vec<Region>) {
                     a.kind.mutates()
                 ),
             );
+        }
+        e.line(1, "],");
+        e.line(1, "workflows: &[");
+        for (wi, w) in app.workflows.iter().enumerate() {
+            e.line(
+                2,
+                &format!(
+                    "rt::WorkflowSpec {{ name: {}, on: {}, version: {}, steps: &[",
+                    rs(&w.name),
+                    rs(&w.on),
+                    rs(&w.version)
+                ),
+            );
+            for (si, step) in w.steps.iter().enumerate() {
+                match &step.kind {
+                    StepKind::Wait { seconds } => e.line(3, &format!("rt::Step::Wait({seconds}),")),
+                    StepKind::Run { action, .. } => e.line(
+                        3,
+                        &format!(
+                            "rt::Step::Run {{ action: {}, arguments: wf_{wi}_{si} }},",
+                            rs(action)
+                        ),
+                    ),
+                }
+            }
+            e.line(2, "] },");
         }
         e.line(1, "],");
         e.line(0, "};");

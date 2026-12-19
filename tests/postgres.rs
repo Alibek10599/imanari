@@ -462,3 +462,63 @@ fn postgres_rules_and_computed_updates_hold_across_instances() {
         "2|1|3"
     );
 }
+
+#[test]
+fn postgres_workflow_steps_run_once_across_instances() {
+    let Some(c) = Cluster::start("pg-flow", false) else {
+        return;
+    };
+    let b = build_as("chores-pg", "chores.nr", &fast_chores());
+    let url = c.database("chores");
+    let env = [("NARI_DATABASE_URL", url.as_str())];
+    let (one, a1, _) = app_with_sessions(&b, &c.dir.join("one.db"), &env);
+    let (two, a2, _) = app_with_sessions(&b, &c.dir.join("two.db"), &env);
+    assert_eq!(a1.actor, a2.actor);
+    let n = 6;
+    for i in 0..n {
+        let (port, s) = if i % 2 == 0 {
+            (one.port, &a1)
+        } else {
+            (two.port, &a2)
+        };
+        let r = call(
+            port,
+            Some(s),
+            "add_chore",
+            &json!({ "title": format!("Chore {i}") }),
+            Some(&format!("c{i}")),
+        )
+        .unwrap();
+        assert_eq!(r.status, 200, "{:?}", r.json());
+    }
+    let start = std::time::Instant::now();
+    while c.psql(
+        "chores",
+        "SELECT count(*) FROM \"_nari_workflows\" WHERE state = 'running'",
+    ) != "0"
+    {
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(20),
+            "workflows did not finish"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    assert_eq!(
+        c.psql(
+            "chores",
+            "SELECT state, count(*) FROM \"_nari_workflows\" GROUP BY state"
+        ),
+        format!("done|{n}")
+    );
+    assert_eq!(
+        c.psql(
+            "chores",
+            "SELECT count(*) FROM \"entity_Chore\" WHERE reminded = 1 AND revision = 2"
+        ),
+        n.to_string()
+    );
+    assert_eq!(
+        c.psql("chores", "SELECT count(*) FROM \"entity_Reminder\""),
+        n.to_string()
+    );
+}
