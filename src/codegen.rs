@@ -658,9 +658,10 @@ fn workflow_fns(e: &mut Emitter, wi: usize, app: &App, w: &Workflow) {
     let trigger = app.action(&w.on).expect("validated trigger");
     let ent = app.action_entity(trigger);
     for (si, step) in w.steps.iter().enumerate() {
-        let StepKind::Run { arguments, .. } = &step.kind else {
+        if matches!(step.kind, StepKind::Wait { .. }) {
             continue;
-        };
+        }
+        let arguments = step.kind.arguments();
         e.line(0, "#[allow(unused_variables)]");
         e.line(
             0,
@@ -792,6 +793,24 @@ pub fn rust_main(c: &Compiled, fingerprint: &str) -> (String, Vec<Region>) {
             );
         }
         e.line(1, "],");
+        e.line(1, "adapters: &[");
+        for a in &app.adapters {
+            e.line(
+                2,
+                &format!(
+                    "rt::AdapterSpec {{ name: {}, base_url: {}, url_env: {}, secret: {}, timeout_ms: {} }},",
+                    rs(&a.name),
+                    rs(&a.base_url),
+                    rs(&a.url_env()),
+                    match &a.secret {
+                        Some(env) => format!("Some({})", rs(env)),
+                        None => "None".into(),
+                    },
+                    a.timeout_ms
+                ),
+            );
+        }
+        e.line(1, "],");
         e.line(1, "workflows: &[");
         for (wi, w) in app.workflows.iter().enumerate() {
             e.line(
@@ -813,6 +832,23 @@ pub fn rust_main(c: &Compiled, fingerprint: &str) -> (String, Vec<Region>) {
                             rs(action)
                         ),
                     ),
+                    StepKind::Send {
+                        adapter, operation, ..
+                    } => {
+                        let op = app
+                            .adapter(adapter)
+                            .and_then(|a| a.operation(operation))
+                            .expect("validated operation");
+                        e.line(
+                            3,
+                            &format!(
+                                "rt::Step::Send {{ adapter: {}, method: {}, path: {}, arguments: wf_{wi}_{si} }},",
+                                rs(adapter),
+                                rs(&op.method),
+                                rs(&op.path)
+                            ),
+                        )
+                    }
                 }
             }
             e.line(2, "] },");
@@ -979,6 +1015,9 @@ fn runtime_features(app: &App) -> String {
     }
     if app.extensions.iter().any(|x| !x.native()) {
         features.push("\"wasm\"");
+    }
+    if !app.adapters.is_empty() {
+        features.push("\"adapters\"");
     }
     match features.is_empty() {
         true => String::new(),

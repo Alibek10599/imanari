@@ -147,6 +147,8 @@ With `mode = oidc` the app has no seeded users or bootstrap link. `/_nari/login`
 | `NARI_PUBLIC_URL`, `NARI_OIDC_CLIENT_SECRET` | For `mode = oidc`: the URL browsers use to reach the app, and the client secret if the provider issued one |
 | `NARI_BIND` | Trusted operator override of the listen address; deployment images set `0.0.0.0` inside the container |
 | `NARI_FAULT` | Dev and test fault injection: `crash_on_start`, `crash_on_request:<action>`, `crash_before_commit:<action>`, `crash_after_commit:<action>` |
+| `NARI_SECRET_<NAME>` | The value of an adapter's `secret = <name>`, sent as a bearer token; required at startup |
+| `NARI_ADAPTER_<NAME>_URL`, `NARI_EGRESS=off` | Local override of an adapter's base URL, and holding all adapter calls (`nari test` always sets it) |
 | `NARI_MUTATIONS_PER_MINUTE` | Operator override of the per-actor mutation limit (default 60); the check still runs |
 | `NARI_SANDBOX=none` | Force the no-isolation path (repair reports `SANDBOX_UNAVAILABLE`) |
 | `NARI_CHROMIUM`, `NARI_REQUIRE_BROWSER` | Browser for the journey test; with `NARI_REQUIRE_BROWSER` set, a missing browser fails the test instead of skipping it |
@@ -188,6 +190,7 @@ Implemented:
 - Typed expressions in `set` values and `require` rules on insert and update actions, with checked integer arithmetic.
 - Pure-function Rust extensions, sandboxed as WebAssembly by default or compiled in as trusted native code by explicit choice.
 - Durable workflows that wait and then run the app's own actions, started atomically with their trigger and resumed after crashes without repeating a step.
+- Outbound adapters: declared HTTPS operations that workflow steps call with an idempotency key, at least once, with destinations listed in production plans.
 - Rust and web generation with SQLite or PostgreSQL persistence, and additive schema migrations on startup.
 - Local development identity and OpenID Connect sign-in, with CSRF, Origin and Host checks, idempotency receipts, and revision checks.
 - Request telemetry, and Docker deployments from reviewed plans with blue-green releases.
@@ -198,7 +201,7 @@ Implemented:
 Unsupported so far, each rejected with a diagnostic:
 
 - Mobile targets, identity providers other than OpenID Connect, and migrations that remove, rename or retype stored data.
-- External effects and adapters, extensions with crate dependencies, and access policy expressions.
+- Inbound webhooks, reading adapter responses, extensions with crate dependencies, and access policy expressions.
 - Public or anonymous access, list filters, and floats or other types beyond Text, Bool, UUID and Int.
 - Division and text operators other than equality.
 - `automatic_release = true`, and canary releases that split traffic between versions.

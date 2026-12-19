@@ -177,3 +177,19 @@ The choices that matter:
 The state lives in a `_nari_workflows` table created on startup like the session table, outside the schema fingerprint, so apps without workflows are unaffected. Workflows are protected from repair. A trigger's contract lists `starts:NAME` among its effects, and the graph gains `workflow` and `step` nodes with `starts`, `has_step` and `runs` edges.
 
 Not done here: steps that call external services (that is the adapter slice, and needs reconciliation as well as idempotency), reading the results of earlier steps, cancellation, and retention of finished instances.
+
+## D25 Adapters are declared HTTP operations that only workflow steps can call
+
+Roadmap item 3 ends with external adapters: letting an app tell another system that something happened, without giving generated code or patches a way to reach arbitrary hosts. The questions were where outbound calls may start, how a reviewer sees where data goes, and what delivery guarantee is honest.
+
+The choices that matter:
+
+- **Calls come only from workflow steps.** An action never calls out inside its request, so a slow or failing service cannot hold a transaction open or turn a user's write into a 5xx. A step gets `adapter` and `operation` instead of `run`, with `arguments` built from `@event` like any other step. The trigger's contract gains `sends:ADAPTER.OPERATION via=WORKFLOW delivery=at_least_once`.
+- **Destinations are fixed in source and in the plan.** `adapter NAME { base_url = "https://..."; operation NAME { method = post; path = "/..."; input ... } }`. The base URL is https (plain http only for loopback), without query, fragment or credentials. Paths are plain ASCII without query, escapes or `..`. Arguments travel only in the JSON body, never in the URL, and redirects are not followed, so no value can steer a request to another host. Production plans list every adapter, URL and operation under `egress`. `NARI_ADAPTER_<NAME>_URL` overrides the URL for local runs and tests; deployment does not pass it, so a production container talks only to the URL in its reviewed plan.
+- **Secrets are names, never values.** `secret = billing_token;` makes the backend read `NARI_SECRET_BILLING_TOKEN` at startup and send it as a bearer token. A backend refuses to start without it, and production plans carry it as an `env:` reference that is resolved at apply time, like the OIDC client secret.
+- **Delivery is at least once, keyed for the receiver.** Each request carries an `Idempotency-Key` fixed per instance and step, and a retry after a timeout or a crash reuses it. Exactly-once is up to the receiver, which can deduplicate on that key. A 2xx moves the instance on. A 408, 425, 429, 5xx, timeout or connection error is retried with the workflow's backoff. Any other 4xx fails the instance with `ADAPTER_HTTP_<status>`. Response bodies are not read, so a step cannot feed a remote answer back into the app.
+- **Egress is opt-in at build time and off in tests.** The HTTP client (reqwest with rustls, already in the lockfile through openidconnect) is compiled in only for apps that declare an adapter. `nari test`, and therefore repair validation, runs apps with `NARI_EGRESS=off`. That holds send steps instead of sending, so candidate patches never reach real services and need no secrets. Adapters and workflows are protected from repair, and a changed `base_url` shows in `nari diff` as an external-effects change with "egress destination changed".
+
+The lease on a claimed step covers the longest adapter timeout as well as the request timeout. Metrics and `nari status` count adapter answers by status.
+
+Not done here: reading responses, GET and DELETE operations, request signing other than bearer tokens, reconciliation for receivers that cannot deduplicate, and inbound webhooks.

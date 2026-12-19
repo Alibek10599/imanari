@@ -48,7 +48,8 @@ fn node_ir(c: &Compiled, id: &str) -> Option<Json> {
         .or_else(|| app.actions.iter().find(|a| a.id == id).map(ir::to_json))
         .or_else(|| app.screens.iter().find(|s| s.id == id).map(ir::to_json))
         .or_else(|| app.extensions.iter().find(|x| x.id == id).map(ir::to_json))
-        .or_else(|| app.workflows.iter().find(|w| w.id == id).map(ir::to_json));
+        .or_else(|| app.workflows.iter().find(|w| w.id == id).map(ir::to_json))
+        .or_else(|| app.adapters.iter().find(|a| a.id == id).map(ir::to_json));
     if found.is_some() {
         return found;
     }

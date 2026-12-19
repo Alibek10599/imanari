@@ -170,6 +170,7 @@ pub fn check_scope(
             "entities",
             "screens",
             "extensions",
+            "adapters",
             "workflows",
         ] {
             if b[key] != c[key] {

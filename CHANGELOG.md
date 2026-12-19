@@ -17,6 +17,7 @@ All notable changes to Imanari are documented here. The format follows [Keep a C
 - `examples/bookmarks`, an app with two sandboxed extensions.
 - Workflows: `workflow NAME { on = ACTION; step ... }` starts in the same transaction as its trigger and runs steps that wait (`wait_seconds`) or call one of the app's insert or update actions with arguments built from `@event`, the committed record. Steps run as the trigger's actor with a per-step idempotency key, so a step retried after a crash never writes twice. A 4xx answer ends the instance as failed, and 5xx answers are retried with backoff. Instances keep their workflow's version, and a backend runs only versions it was built with. `nari status` shows running, done and failed counts.
 - `examples/chores`, an app with a reminder workflow.
+- Adapters: `adapter NAME { base_url; secret; operation NAME { method; path; input ... } }` declares an external HTTP service, and a workflow step with `adapter` and `operation` calls it with a JSON body, a per-step `Idempotency-Key` and the secret from `NARI_SECRET_<NAME>` as a bearer token. Delivery is at least once: 408, 429, 5xx and network errors retry, other 4xx fail the instance. URLs are fixed in source and listed under `egress` in production plans; `NARI_EGRESS=off` holds calls, and `nari test` always sets it.
 - The toolchain pin includes the `wasm32-unknown-unknown` target.
 
 ### Fixed

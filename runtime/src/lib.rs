@@ -65,6 +65,87 @@ pub enum Step {
         action: &'static str,
         arguments: StepArguments,
     },
+    Send {
+        adapter: &'static str,
+        method: &'static str,
+        path: &'static str,
+        arguments: StepArguments,
+    },
+}
+
+pub struct AdapterSpec {
+    pub name: &'static str,
+    pub base_url: &'static str,
+    pub url_env: &'static str,
+    pub secret: Option<&'static str>,
+    pub timeout_ms: u64,
+}
+
+#[cfg_attr(not(feature = "adapters"), allow(dead_code))]
+struct Endpoint {
+    name: &'static str,
+    url: String,
+    secret: Option<String>,
+    timeout: Duration,
+}
+
+fn adapter_url_ok(u: &str) -> bool {
+    let rest = if let Some(r) = u.strip_prefix("https://") {
+        r
+    } else if let Some(r) = u.strip_prefix("http://") {
+        let host = r.split(['/', ':']).next().unwrap_or_default();
+        if host != "127.0.0.1" && host != "localhost" {
+            return false;
+        }
+        r
+    } else {
+        return false;
+    };
+    !rest.is_empty()
+        && !rest.starts_with('/')
+        && !rest.contains(['?', '#', ' ', '@'])
+        && rest.is_ascii()
+}
+
+fn egress_off() -> bool {
+    std::env::var("NARI_EGRESS").as_deref() == Ok("off")
+}
+
+fn endpoints(spec: &AppSpec) -> Result<Vec<Endpoint>, String> {
+    if !spec.adapters.is_empty() && !cfg!(feature = "adapters") {
+        return Err("adapters need a runtime built with the adapters feature".into());
+    }
+    if egress_off() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    for a in spec.adapters {
+        let url = std::env::var(a.url_env)
+            .ok()
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| a.base_url.to_string());
+        let url = url.trim_end_matches('/').to_string();
+        if !adapter_url_ok(&url) {
+            return Err(format!(
+                "adapter {} URL must be https (plain http only for 127.0.0.1 and localhost), without query, fragment or credentials; check {}",
+                a.name, a.url_env
+            ));
+        }
+        let secret = match a.secret {
+            Some(var) => match std::env::var(var) {
+                Ok(v) if !v.is_empty() => Some(v),
+                _ => return Err(format!("adapter {} needs the secret {var}", a.name)),
+            },
+            None => None,
+        };
+        out.push(Endpoint {
+            name: a.name,
+            url,
+            secret,
+            timeout: Duration::from_millis(a.timeout_ms),
+        });
+    }
+    Ok(out)
 }
 
 pub struct WorkflowSpec {
@@ -103,6 +184,7 @@ pub struct AppSpec {
     pub index_html: &'static str,
     pub assets: &'static [Asset],
     pub actions: &'static [ActionSpec],
+    pub adapters: &'static [AdapterSpec],
     pub workflows: &'static [WorkflowSpec],
 }
 
@@ -801,6 +883,12 @@ struct Shared {
     shutdown: watch::Sender<bool>,
     telemetry: Telemetry,
     secure_cookies: bool,
+    #[cfg_attr(not(feature = "adapters"), allow(dead_code))]
+    endpoints: Vec<Endpoint>,
+    egress_off: bool,
+    egress: Mutex<BTreeMap<&'static str, BTreeMap<String, u64>>>,
+    #[cfg(feature = "adapters")]
+    http: reqwest::Client,
     #[cfg(feature = "oidc")]
     oidc: Option<oidc::Oidc>,
 }
@@ -923,6 +1011,7 @@ const WORKFLOW_COLS: Cols<'static> = &[
 ];
 
 enum StepOutcome {
+    Hold,
     Next(i64),
     Retry(String),
     Failed(String),
@@ -965,7 +1054,15 @@ async fn workflow_tick(app: &Arc<Shared>) -> Result<usize, sqlx::Error> {
     let mut args: Vec<Arg> = vec![now.into()];
     args.extend(app.spec.workflows.iter().map(|w| Arg::from(w.version)));
     let rows = app.db.fetch_all(&sql, &args, WORKFLOW_COLS).await?;
-    let lease_ms = i64::try_from(app.spec.request_timeout_ms).unwrap_or(30_000) * 2 + 5_000;
+    let longest = app
+        .spec
+        .adapters
+        .iter()
+        .map(|a| a.timeout_ms)
+        .chain([app.spec.request_timeout_ms])
+        .max()
+        .unwrap_or(30_000);
+    let lease_ms = i64::try_from(longest).unwrap_or(30_000) * 2 + 5_000;
     let mut advanced = 0;
     for row in rows {
         let text = |k: &str| row[k].as_str().unwrap_or_default().to_string();
@@ -990,6 +1087,10 @@ async fn workflow_tick(app: &Arc<Shared>) -> Result<usize, sqlx::Error> {
         let now = now_ms();
         let last = usize::try_from(step + 1).is_ok_and(|n| n >= w.steps.len());
         let (sql, args): (&str, Vec<Arg>) = match outcome {
+            StepOutcome::Hold => (
+                "UPDATE \"_nari_workflows\" SET \"due_ms\" = $1, \"lease_ms\" = 0, \"updated_ms\" = $2 WHERE \"id\" = $3",
+                vec![(now + 60_000).into(), now.into(), id.clone().into()],
+            ),
             StepOutcome::Next(_) if last => (
                 "UPDATE \"_nari_workflows\" SET \"step\" = $1, \"state\" = 'done', \"attempts\" = 0, \"lease_ms\" = 0, \"updated_ms\" = $2 WHERE \"id\" = $3",
                 vec![(step + 1).into(), now.into(), id.clone().into()],
@@ -1034,13 +1135,10 @@ async fn run_step(
     step: i64,
 ) -> StepOutcome {
     let index = usize::try_from(step).unwrap_or(usize::MAX);
-    let (action, arguments) = match w.steps.get(index) {
+    let arguments = match w.steps.get(index) {
         Some(Step::Wait(seconds)) => return StepOutcome::Next(now_ms() + seconds * 1000),
-        Some(Step::Run { action, arguments }) => (*action, arguments),
+        Some(Step::Run { arguments, .. } | Step::Send { arguments, .. }) => arguments,
         None => return StepOutcome::Next(now_ms()),
-    };
-    let Some(spec) = app.spec.actions.iter().find(|a| a.name == action) else {
-        return StepOutcome::Failed("UNKNOWN_ACTION".into());
     };
     let Ok(event) = serde_json::from_str::<Value>(event) else {
         return StepOutcome::Failed("INTERNAL".into());
@@ -1049,6 +1147,29 @@ async fn run_step(
         Ok(map) => map,
         Err(e) if e.status >= 500 => return StepOutcome::Retry(e.code.into()),
         Err(e) => return StepOutcome::Failed(e.code.into()),
+    };
+    let action = match &w.steps[index] {
+        Step::Send {
+            adapter,
+            method,
+            path,
+            ..
+        } => {
+            return send(
+                app,
+                adapter,
+                method,
+                path,
+                map,
+                &format!("nari-{id}-{step}"),
+            )
+            .await;
+        }
+        Step::Run { action, .. } => *action,
+        Step::Wait(_) => return StepOutcome::Next(now_ms()),
+    };
+    let Some(spec) = app.spec.actions.iter().find(|a| a.name == action) else {
+        return StepOutcome::Failed("UNKNOWN_ACTION".into());
     };
     let ctx = Ctx {
         shared: app.clone(),
@@ -1070,6 +1191,73 @@ async fn run_step(
         Ok(Err(e)) if e.status < 500 => StepOutcome::Failed(e.code.into()),
         Ok(Err(e)) => StepOutcome::Retry(e.code.into()),
         Err(_) => StepOutcome::Retry("TIMEOUT".into()),
+    }
+}
+
+#[cfg(feature = "adapters")]
+async fn send(
+    app: &Arc<Shared>,
+    adapter: &'static str,
+    method: &str,
+    path: &str,
+    map: Map<String, Value>,
+    key: &str,
+) -> StepOutcome {
+    if app.egress_off {
+        return StepOutcome::Hold;
+    }
+    let Some(ep) = app.endpoints.iter().find(|e| e.name == adapter) else {
+        return StepOutcome::Failed("UNKNOWN_ADAPTER".into());
+    };
+    let method = reqwest::Method::from_bytes(method.as_bytes()).unwrap_or(reqwest::Method::POST);
+    let mut req = app
+        .http
+        .request(method, format!("{}{path}", ep.url))
+        .timeout(ep.timeout)
+        .header("content-type", "application/json")
+        .header("idempotency-key", key)
+        .header("user-agent", "imanari-runtime")
+        .body(Value::Object(map).to_string());
+    if let Some(secret) = &ep.secret {
+        req = req.bearer_auth(secret);
+    }
+    let (outcome, label) = match req.send().await {
+        Ok(resp) => {
+            let status = resp.status().as_u16();
+            let code = format!("ADAPTER_HTTP_{status}");
+            match status {
+                200..=299 => (StepOutcome::Next(now_ms()), status.to_string()),
+                408 | 425 | 429 | 500..=599 => (StepOutcome::Retry(code), status.to_string()),
+                _ => (StepOutcome::Failed(code), status.to_string()),
+            }
+        }
+        Err(e) if e.is_timeout() => (
+            StepOutcome::Retry("ADAPTER_TIMEOUT".into()),
+            "timeout".into(),
+        ),
+        Err(_) => (
+            StepOutcome::Retry("ADAPTER_UNREACHABLE".into()),
+            "unreachable".into(),
+        ),
+    };
+    if let Ok(mut stats) = app.egress.lock() {
+        *stats.entry(adapter).or_default().entry(label).or_default() += 1;
+    }
+    outcome
+}
+
+#[cfg(not(feature = "adapters"))]
+async fn send(
+    app: &Arc<Shared>,
+    _: &'static str,
+    _: &str,
+    _: &str,
+    _: Map<String, Value>,
+    _: &str,
+) -> StepOutcome {
+    match app.egress_off {
+        true => StepOutcome::Hold,
+        false => StepOutcome::Failed("ADAPTERS_DISABLED".into()),
     }
 }
 
@@ -1988,6 +2176,10 @@ async fn metrics_route(State(app): State<Arc<Shared>>, headers: HeaderMap) -> Re
     if let Some(w) = workflow_counts(&app).await {
         data["workflows"] = w;
     }
+    if !app.spec.adapters.is_empty() {
+        let stats = app.egress.lock().map(|s| json!(*s)).unwrap_or_default();
+        data["adapters"] = stats;
+    }
     data["schema"] = json!("nari-metrics/0.1");
     data["instance"] = json!(app.instance);
     data["source_sha256"] = json!(app.spec.source_sha256);
@@ -2826,6 +3018,24 @@ async fn serve(spec: &'static AppSpec) -> ExitCode {
         log("fault injection crash_on_start");
         std::process::abort();
     }
+    let endpoints = match endpoints(spec) {
+        Ok(e) => e,
+        Err(m) => {
+            log(&m);
+            return ExitCode::from(EXIT_CONFIG);
+        }
+    };
+    #[cfg(feature = "adapters")]
+    let http = match reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            log(&format!("cannot start the adapter HTTP client: {e}"));
+            return ExitCode::from(EXIT_CONFIG);
+        }
+    };
     let db = match open_database(spec, &cfg.database).await {
         Ok(db) => db,
         Err(OpenError::MigrationRequired(m)) => {
@@ -2935,6 +3145,11 @@ async fn serve(spec: &'static AppSpec) -> ExitCode {
         shutdown: tx,
         telemetry,
         secure_cookies,
+        endpoints,
+        egress_off: egress_off(),
+        egress: Mutex::new(BTreeMap::new()),
+        #[cfg(feature = "adapters")]
+        http,
         #[cfg(feature = "oidc")]
         oidc,
     });

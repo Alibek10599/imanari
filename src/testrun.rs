@@ -549,7 +549,7 @@ fn start(o: &RunOptions, label: &str) -> Result<launch::AppProcess, String> {
         database: db,
         port: 0,
         log: Some(o.run_dir.join(format!("{label}.log"))),
-        env: Vec::new(),
+        env: vec![("NARI_EGRESS".into(), "off".into())],
         wrapper: o.wrapper.clone(),
     })
 }

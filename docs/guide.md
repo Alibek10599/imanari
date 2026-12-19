@@ -483,6 +483,52 @@ What you can rely on:
 
 `nari status` shows how many instances of each workflow are running, done and failed.
 
+## Adapters
+
+An adapter tells another service that something happened. Declare the service and its operations, then call an operation from a workflow step:
+
+```nari
+adapter notify {
+  base_url = "https://hooks.example.com";
+  secret = hook_token;
+
+  operation chore_added {
+    method = post;
+    path = "/v1/chores";
+
+    input chore {
+      type = UUID;
+    }
+
+    input title {
+      type = Text;
+    }
+  }
+}
+
+workflow announce {
+  on = add_chore;
+
+  step tell {
+    adapter = notify;
+    operation = chore_added;
+    arguments = {
+      chore: @event.id,
+      title: @event.title,
+    };
+  }
+}
+```
+
+After `add_chore` commits, the app sends `POST https://hooks.example.com/v1/chores` with the body `{"chore": "...", "title": "..."}`, an `Idempotency-Key` header and `Authorization: Bearer` followed by the value of `NARI_SECRET_HOOK_TOKEN`. Without that variable the app does not start.
+
+Things to know:
+
+- Only workflow steps call adapters, never actions directly, so a slow service never slows a request down.
+- Delivery is at least once. A timeout, a 429 or a 5xx is retried with the same `Idempotency-Key`, so the receiving service should ignore a key it has already seen. Any other 4xx fails the instance.
+- The URL is fixed in the source and shown in production plans. Arguments go only in the body. For local runs, `NARI_ADAPTER_NOTIFY_URL=http://127.0.0.1:9000` points the adapter at a local server.
+- `nari test` runs the app with `NARI_EGRESS=off`, so tests and repair never call real services. Send steps just wait.
+
 ## Screens
 
 A screen is one page. It has a `route`, a `title`, and a `query` that names a list action.
@@ -628,7 +674,7 @@ These are rejected with a diagnostic rather than half-supported:
 - Delete actions, list filters and sorting.
 - Division and text operators other than equality. Write an extension instead.
 - Floats, dates, nullable fields and references between entities.
-- Custom JavaScript, extensions with crate dependencies, and calls to external services, including from workflows.
+- Custom JavaScript, extensions with crate dependencies, calls to external services from anywhere but a workflow step, and reading their answers.
 - Mobile targets.
 
 For deployment with Docker, sign-in with OpenID Connect and the repair pipeline, continue with the [README](../README.md). For exact rules, see the [specification](spec.md).
