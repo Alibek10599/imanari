@@ -24,13 +24,13 @@ Implement a real `.nr` parser, semantic checks, canonical intermediate represent
 
 The reference application is Fieldwork: two users can create, list, and complete their own tasks. The complete operation checks a record revision to prevent lost updates. A worker can crash and recover without losing committed tasks. A seeded bug can be reproduced, patched in an isolated workspace, validated, and recorded. No live LLM account is required to run the acceptance suite.
 
-0.1 is a developer preview, not a production-ready application platform. Native mobile, arbitrary custom business functions, external effects, multi-step durable workflows, production authentication, cloud provisioning, and autonomous production patch release are later milestones with explicit gates below. The compiler MUST reject their declarations in 0.1. Do not substitute placeholder endpoints for working features or claim mobile delivery from a browser preview.
+0.1 is a developer preview, not a production-ready application platform. Native mobile, arbitrary custom business functions, external effects, production authentication, cloud provisioning, and autonomous production patch release are later milestones with explicit gates below. The compiler MUST reject their declarations in 0.1. Do not substitute placeholder endpoints for working features or claim mobile delivery from a browser preview.
 
 ### Subsequent releases
 
 1. Production web: real identity adapter, PostgreSQL, migration compatibility, a single deployment adapter, telemetry and staged releases. Delivered in tool version 0.3 (D16–D21 in [decisions](decisions.md)).
 2. Mobile: generated SwiftUI and Kotlin Compose views, shared generated API contracts, native extension boundaries, compatibility with older clients, and explicit offline policies.
-3. Extended language: typed business expressions and trusted native extensions, then durable workflows and external adapters. Typed expressions and `require` rules (D22) and pure-function extensions (D23) are implemented; durable workflows and external adapters are not.
+3. Extended language: typed business expressions and trusted native extensions, then durable workflows and external adapters. Typed expressions and `require` rules (D22), pure-function extensions (D23) and durable workflows over the app's own actions (D24) are implemented; external adapters are not.
 4. Adaptive operations: canary deployment, external operational repair, evidence-based recovery selection, and narrowly scoped automatic repair releases.
 
 Do not implement all future releases before making 0.1 usable. Their requirements constrain interfaces; they do not justify speculative frameworks.
@@ -79,7 +79,7 @@ One app file is sufficient in 0.1. Logical graph nodes, not file boundaries, det
 
 ### 5.2 Schema and typing
 
-The only app property is `targets`, exactly `[web]` in 0.1. Supported top-level blocks are `identity`, `entity`, `extension`, `action`, `screen`, `runtime`, `recovery`, and `repair`. Exactly one identity, runtime, recovery, and repair block is required; other blocks may repeat with unique names. IDs are `app-name/kind/name`; nested IDs append their kind/name. Names are stable identifiers, not generated line-number IDs. Renames are removals plus additions in 0.1.
+The only app property is `targets`, exactly `[web]` in 0.1. Supported top-level blocks are `identity`, `entity`, `extension`, `action`, `workflow`, `screen`, `runtime`, `recovery`, and `repair`. Exactly one identity, runtime, recovery, and repair block is required; other blocks may repeat with unique names. IDs are `app-name/kind/name`; nested IDs append their kind/name. Names are stable identifiers, not generated line-number IDs. Renames are removals plus additions in 0.1.
 
 Field and input blocks have `type` in `Text | Bool | UUID | Int`. Text permits `min_length` and `max_length`, counted in Unicode scalar values; default bounds are 0..4096. Integers are restricted to the JavaScript-safe inclusive range ±9,007,199,254,740,991 and stored as checked Rust integers. UUIDs have canonical lowercase string representation. No implicit casts, nullable values, floats, arbitrary references, or user-defined pointers. All inputs are required; `default` is allowed on entity fields only and must match the type and constraints. HTTP requests containing unknown input fields are rejected.
 
@@ -126,6 +126,12 @@ A call `NAME(arg, ...)` is an expression of the declared return type and may app
 - `native` compiles the file into the backend and calls it in process. It is trusted code: `forbid(unsafe_code)` still applies and a panic is caught, but nothing stops it from using files, the network or the environment. The action's inferred effects mark it `trust=in_process`.
 
 A trap, exhausted fuel, a memory limit, malformed output, a panic or a non-canonical UUID result fails the request with `500 EXTENSION_FAILED`; an Int result outside the safe range fails it with `422 OUT_OF_RANGE`. Nothing is written either way. Extension source hashes are part of `semantic_sha256` and `source_sha256`. Repair patches cannot edit extension files, declarations or the calls an action makes.
+
+#### Workflows
+
+A `workflow NAME { on = ACTION; step NAME { ... } ... }` block runs steps after its trigger, an insert or update action, commits ([D24](decisions.md)). Steps run in declaration order. Each step has either `wait_seconds` (1 to 31,536,000) or `run` (an insert or update action) with `arguments`, an object that gives every input of that action an expression. Argument expressions may use literals, `@event.FIELD` (any field of the record the trigger committed, including `id` and `revision`), operators and extension calls, and must match the input's type. A workflow has 1 to 32 steps, cannot end with a wait, and cannot start itself again through any chain of workflows.
+
+An instance is written in the trigger's transaction, so it exists exactly when the trigger committed; a replayed request starts nothing. A run step calls the action as the trigger's actor with an idempotency key fixed for that instance and step, so owner scoping, rules and revision checks apply, and a step retried after a crash returns its stored receipt instead of writing twice. A 4xx result ends the instance as `failed`. A 5xx result or timeout is retried with doubling backoff, at most five attempts. Each instance records its workflow's version, and a backend runs only versions it was compiled with; instances of other versions are left as they are. Steps never call external services.
 
 There are still no arbitrary JavaScript function bodies, and an in-process Rust extension cannot be held to its declared effects; only `wasm` isolation is a boundary.
 
@@ -255,7 +261,7 @@ These are roadmap contracts, not 0.1 implementation requirements. Version 0.3 im
 - Database changes follow expand/migrate/contract where needed. Destructive changes and data repair need separate authority. Compatibility must be checked before reverting a binary; database rollback is not assumed.
 - Mobile clients carry contract versions. Backend changes must account for installed older clients. Offline writes require explicit queue, idempotency, conflict-resolution, and retention semantics. Do not label an operation offline-safe without them.
 - Native mobile binaries follow platform distribution requirements. Remote repair cannot assume arbitrary native code replacement on already-installed devices; server recovery, declared remote configuration, or a new client release may be required.
-- Workflows persist versioned state and effect receipts. Recovery is at-least-once unless an adapter supplies stronger guarantees. External effects require idempotency or reconciliation; exactly-once execution cannot be inferred from a workflow log.
+- Workflows persist versioned state and effect receipts. Recovery is at-least-once unless an adapter supplies stronger guarantees. External effects require idempotency or reconciliation; exactly-once execution cannot be inferred from a workflow log. Workflow steps over the app's own actions use the actions' idempotency receipts (D24).
 - Third-party services can participate through typed adapters and observability even if their code is unavailable. Healing is limited to the adapter's actual controls. An opaque service cannot be promised arbitrary internal repair.
 - Native extensions expose typed owned values, no user raw pointers, and explicit allocation/error behavior. Trusted in-process extensions can exceed declared effects; untrusted extensions require a real isolation boundary. Pure-function extensions implement this with `isolation = wasm` as the boundary and `isolation = native` as the trusted case (D23). Browser client validation is never the authoritative backend policy.
 

@@ -19,6 +19,8 @@ pub struct App {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub extensions: Vec<Extension>,
     pub actions: Vec<Action>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub workflows: Vec<Workflow>,
     pub screens: Vec<Screen>,
     pub runtime: Runtime,
     pub recovery: Recovery,
@@ -164,6 +166,62 @@ pub struct Extension {
 impl Extension {
     pub fn native(&self) -> bool {
         self.isolation == "native"
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Workflow {
+    pub id: String,
+    pub name: String,
+    pub on: String,
+    pub steps: Vec<Step>,
+    pub version: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Step {
+    pub id: String,
+    pub name: String,
+    #[serde(flatten)]
+    pub kind: StepKind,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum StepKind {
+    Wait {
+        seconds: i64,
+    },
+    Run {
+        action: String,
+        arguments: Vec<StepArgument>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct StepArgument {
+    pub input: String,
+    pub expr: Expr,
+}
+
+impl Workflow {
+    pub fn runs(&self) -> impl Iterator<Item = (&Step, &str, &[StepArgument])> {
+        self.steps.iter().filter_map(|s| match &s.kind {
+            StepKind::Run { action, arguments } => Some((s, action.as_str(), arguments.as_slice())),
+            StepKind::Wait { .. } => None,
+        })
+    }
+
+    pub fn calls(&self) -> BTreeSet<String> {
+        self.runs()
+            .flat_map(|(_, _, args)| args.iter().flat_map(|a| a.expr.calls()))
+            .collect()
+    }
+
+    pub fn versioned(mut self) -> Self {
+        self.version = String::new();
+        self.version = sha256_hex(canonical_compact(&to_json(&self)).as_bytes());
+        self
     }
 }
 
@@ -446,6 +504,10 @@ impl App {
 
     pub fn extension(&self, name: &str) -> Option<&Extension> {
         self.extensions.iter().find(|x| x.name == name)
+    }
+
+    pub fn started_by<'a>(&'a self, action: &'a str) -> impl Iterator<Item = &'a Workflow> {
+        self.workflows.iter().filter(move |w| w.on == action)
     }
 
     pub fn action_entity(&self, a: &Action) -> &Entity {

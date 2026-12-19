@@ -67,6 +67,12 @@ fn flatten(c: &Compiled) -> BTreeMap<String, (String, Json)> {
             put(&r.id, "rule", ir::to_json(r));
         }
     }
+    for w in &app.workflows {
+        put(&w.id, "workflow", strip(ir::to_json(w), &["steps"]));
+        for step in &w.steps {
+            put(&step.id, "step", ir::to_json(step));
+        }
+    }
     for s in &app.screens {
         put(&s.id, "screen", strip(ir::to_json(s), &["forms", "lists"]));
         for f in &s.forms {
@@ -97,6 +103,8 @@ fn category(kind: &str, key: &str) -> Option<&'static str> {
         ("extension", "isolation") => "trust",
         ("extension", "inputs" | "returns") => "input/output",
         ("extension", "sha256" | "source") => "behavior",
+        ("workflow", "") => "capability",
+        ("workflow" | "step", _) => "behavior",
         ("entity", "") => "data migration",
         ("entity", "owner_field") => "access",
         ("field", "" | "type") => "data migration",
@@ -136,6 +144,9 @@ fn affected(graphs: &[&Graph], start: &str) -> Vec<String> {
         "checks_revision",
         "may_edit",
         "contains",
+        "starts",
+        "runs",
+        "has_step",
     ];
     let mut seen: BTreeSet<String> = BTreeSet::new();
     let mut frontier = vec![start.to_string()];
@@ -160,7 +171,16 @@ fn affected(graphs: &[&Graph], start: &str) -> Vec<String> {
             graphs.iter().any(|g| {
                 matches!(
                     g.kind(id),
-                    Some("action" | "screen" | "form" | "list" | "button" | "entity" | "repair")
+                    Some(
+                        "action"
+                            | "workflow"
+                            | "screen"
+                            | "form"
+                            | "list"
+                            | "button"
+                            | "entity"
+                            | "repair"
+                    )
                 )
             })
         })
@@ -234,6 +254,11 @@ pub fn diff(base: &Compiled, cur: &Compiled) -> Json {
                             _ => "changed in both directions",
                         };
                         detail = format!("{detail} ({verdict})");
+                    }
+                    if k == "version" && kind == "workflow" {
+                        detail = format!(
+                            "{detail} (running instances of the old version are left for a backend that still runs it)"
+                        );
                     }
                     if k == "isolation" && n.get(k) == Some(&json!("native")) {
                         detail = format!(

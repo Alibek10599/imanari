@@ -170,6 +170,7 @@ pub fn check_scope(
             "entities",
             "screens",
             "extensions",
+            "workflows",
         ] {
             if b[key] != c[key] {
                 changed.push(key.to_string());

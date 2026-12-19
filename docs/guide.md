@@ -440,6 +440,49 @@ A `wasm` extension cannot read files, the clock, the network or environment vari
 
 You need the WebAssembly target once: `rustup target add wasm32-unknown-unknown`.
 
+## Workflows
+
+A workflow does something later, after the request that started it has finished. This comes from [`examples/chores`](../examples/chores/chores.nr):
+
+```nari
+workflow remind_later {
+  on = add_chore;
+
+  step pause {
+    wait_seconds = 3600;
+  }
+
+  step flag {
+    run = remind;
+    arguments = {
+      id: @event.id,
+      revision: @event.revision,
+    };
+  }
+
+  step log {
+    run = log_reminder;
+    arguments = {
+      chore: @event.id,
+      title: @event.title,
+    };
+  }
+}
+```
+
+Every time `add_chore` commits, an hour later the app calls `remind` on the new chore and then `log_reminder`. `@event` is the record the trigger saved, so `@event.revision` is the revision the chore had then. If the user finished the chore in the meantime, its revision moved on, `remind` answers `409 REVISION_CONFLICT`, and the workflow stops there. Nothing is flagged and nothing is logged. That is usually what "remind me unless I did it" means.
+
+A step either waits (`wait_seconds`) or runs one of the app's insert or update actions. `arguments` must give every input of that action a value of the right type. Steps run in order, as the user whose request started the workflow, so a step can only touch that user's records.
+
+What you can rely on:
+
+- A workflow starts in the same transaction as its trigger. If the request failed, nothing starts. If the browser retried, the retry starts nothing new.
+- Each step happens once. If the backend crashes halfway, the step is retried with the same idempotency key, and the action returns its stored response instead of writing again.
+- A step that gets a 4xx answer ends the workflow as `failed`. A 5xx or a timeout is retried up to five times, waiting longer each time.
+- Changing a workflow gives it a new version. Running instances of the old version are left alone and finish only on a backend that still has that version, for example the old color during a blue-green release. `nari diff` points this out.
+
+`nari status` shows how many instances of each workflow are running, done and failed.
+
 ## Screens
 
 A screen is one page. It has a `route`, a `title`, and a `query` that names a list action.
@@ -585,7 +628,7 @@ These are rejected with a diagnostic rather than half-supported:
 - Delete actions, list filters and sorting.
 - Division and text operators other than equality. Write an extension instead.
 - Floats, dates, nullable fields and references between entities.
-- Custom JavaScript, extensions with crate dependencies, workflows and calls to external services.
+- Custom JavaScript, extensions with crate dependencies, and calls to external services, including from workflows.
 - Mobile targets.
 
 For deployment with Docker, sign-in with OpenID Connect and the repair pipeline, continue with the [README](../README.md). For exact rules, see the [specification](spec.md).

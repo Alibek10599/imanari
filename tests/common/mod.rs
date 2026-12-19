@@ -84,6 +84,28 @@ pub fn build(name: &str, src: &str) -> Built {
     }
 }
 
+pub fn build_as(name: &str, file: &str, src: &str) -> Built {
+    let dir = scratch(name);
+    std::fs::write(dir.join(file), src).unwrap();
+    let project = Project::locate(Some(dir)).unwrap();
+    let (compiled, _) = imanari::compile(src, &project.file_name).expect("source compiles");
+    let built = imanari::pipeline::build_in(&project, &compiled, Path::new(SHARED_TARGET))
+        .unwrap_or_else(|(_, d)| panic!("build failed: {d:#?}"));
+    Built {
+        project,
+        binary: built.binary,
+        compiled,
+    }
+}
+
+pub const CHORES: &str = include_str!("../../examples/chores/chores.nr");
+
+pub fn fast_chores() -> String {
+    CHORES
+        .replace("wait_seconds = 3600;", "wait_seconds = 1;")
+        .replace("request_timeout_ms = 5000;", "request_timeout_ms = 1000;")
+}
+
 pub fn fieldwork() -> &'static Built {
     static BUILT: OnceLock<Built> = OnceLock::new();
     BUILT.get_or_init(|| build("fieldwork", FIXTURE))

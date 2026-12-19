@@ -181,6 +181,7 @@ static SPEC: rt::AppSpec = rt::AppSpec {
             handler: list_tasks,
         },
     ],
+    workflows: &[],
 };
 
 fn main() -> std::process::ExitCode {

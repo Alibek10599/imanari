@@ -738,6 +738,18 @@ fn status(p: &Project) -> CmdResult {
             a["requests"], a["latency_us"]["p95_le"]
         ));
     }
+    let w = &s["metrics"]["workflows"];
+    for (name, n) in w["current"].as_object().into_iter().flatten() {
+        human.push_str(&format!(
+            "\n  workflow {name}: {} running, {} done, {} failed",
+            n["running"], n["done"], n["failed"]
+        ));
+    }
+    if let Some(n) = w["running_other_versions"].as_u64().filter(|n| *n > 0) {
+        human.push_str(&format!(
+            "\n  workflow instances from other versions waiting: {n}"
+        ));
+    }
     if let Some(d) = s["metrics"]["dropped_events"].as_u64().filter(|d| *d > 0) {
         human.push_str(&format!("\n  telemetry events dropped: {d}"));
     }
