@@ -1,0 +1,9 @@
+{
+  "name": "saved bookmarks get a slug from the sandboxed extension and plain http is refused",
+  "covers": ["bookmarks/action/save_bookmark", "bookmarks/extension/slugify", "bookmarks/extension/is_https"],
+  "steps": [
+    { "as": "a", "action": "save_bookmark", "input": { "title": "Rust 1.97: What's New?", "url": "https://blog.rust-lang.org" }, "expect": { "status": 200, "data": { "slug": "rust-1-97-what-s-new" } } },
+    { "as": "a", "action": "save_bookmark", "input": { "title": "Plain", "url": "http://example.com" }, "expect": { "status": 422, "error": "RULE_FAILED" } },
+    { "as": "a", "action": "save_bookmark", "input": { "title": "!!!", "url": "https://example.com" }, "expect": { "status": 422, "error": "RULE_FAILED" } }
+  ]
+}

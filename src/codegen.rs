@@ -1,5 +1,6 @@
 use crate::ir::{
-    self, Action, ActionKind, App, Binding, Compiled, Entity, Expr, Field, Literal, Type,
+    self, Action, ActionKind, App, Assign, Binding, Compiled, Entity, Expr, Extension, Field,
+    Literal, Type,
 };
 use crate::syntax::{BinaryOp, UnaryOp};
 use imanari_runtime as rt;
@@ -169,6 +170,7 @@ fn expr_base(e: &Expr, a: &Action, ent: &Entity) -> &'static str {
             Some(_) => "Int",
             None => "Bool",
         },
+        Expr::Call { returns, .. } => ir::base_name(returns),
     }
 }
 
@@ -224,7 +226,140 @@ fn expr_rs(e: &Expr, a: &Action, ent: &Entity, vars: &Vars) -> String {
                 operand_rs(right, a, ent, vars)
             ),
         },
+        Expr::Call {
+            extension, args, ..
+        } => {
+            let args: Vec<String> = args
+                .iter()
+                .map(|x| {
+                    let code = expr_rs(x, a, ent, vars);
+                    match x {
+                        Expr::Call { returns, .. } if returns == "Text" || returns == "UUID" => {
+                            format!("&{code}")
+                        }
+                        _ => code,
+                    }
+                })
+                .collect();
+            format!("ext_{extension}({})?", args.join(", "))
+        }
     }
+}
+
+fn rust_type(ty: &str) -> &'static str {
+    match ty {
+        "Text" | "UUID" => "String",
+        "Bool" => "bool",
+        _ => "i64",
+    }
+}
+
+fn param_type(ty: &str) -> &'static str {
+    match ty {
+        "Text" | "UUID" => "&str",
+        "Bool" => "bool",
+        _ => "i64",
+    }
+}
+
+fn extension_fn(e: &mut Emitter, x: &Extension) {
+    let params: Vec<String> = x
+        .inputs
+        .iter()
+        .enumerate()
+        .map(|(i, p)| format!("a{i}: {}", param_type(&p.ty)))
+        .collect();
+    let upper = x.name.to_uppercase();
+    if !x.native() {
+        e.line(
+            0,
+            &format!(
+                "static EXT_{upper}: rt::wasm::Wasm = rt::wasm::Wasm::new({}, include_bytes!({}));",
+                rs(&x.name),
+                rs(&format!("../../ext/{}.wasm", x.name))
+            ),
+        );
+    }
+    e.line(
+        0,
+        &format!(
+            "fn ext_{}({}) -> Result<{}, rt::ApiError> {{",
+            x.name,
+            params.join(", "),
+            rust_type(&x.returns)
+        ),
+    );
+    if x.native() {
+        let mut args = Vec::new();
+        for (i, p) in x.inputs.iter().enumerate() {
+            if matches!(p.ty.as_str(), "Text" | "UUID") {
+                e.line(1, &format!("let a{i} = a{i}.to_owned();"));
+            }
+            args.push(format!("a{i}"));
+        }
+        let call = format!(
+            "rt::native({}, move || ext::{}::{}({}))",
+            rs(&x.name),
+            x.name,
+            x.name,
+            args.join(", ")
+        );
+        e.line(
+            1,
+            &match x.returns.as_str() {
+                "Int" => format!("{call}.and_then(rt::ext_int)"),
+                "UUID" => format!("{call}.and_then(|v| rt::ext_uuid({}, v))", rs(&x.name)),
+                _ => call,
+            },
+        );
+    } else {
+        let args: Vec<String> = x
+            .inputs
+            .iter()
+            .enumerate()
+            .map(|(i, p)| match p.ty.as_str() {
+                "Text" | "UUID" => format!("rt::ExtArg::Text(a{i})"),
+                "Bool" => format!("rt::ExtArg::Bool(a{i})"),
+                _ => format!("rt::ExtArg::Int(a{i})"),
+            })
+            .collect();
+        let getter = match x.returns.as_str() {
+            "Text" => "text",
+            "UUID" => "uuid",
+            "Bool" => "boolean",
+            _ => "int",
+        };
+        e.line(1, &format!("EXT_{upper}.{getter}(&[{}])", args.join(", ")));
+    }
+    e.line(0, "}");
+}
+
+pub fn wasm_shim(x: &Extension) -> String {
+    let mut out = String::from(
+        "#![allow(dead_code)]\n\n#[forbid(unsafe_code)]\nmod user;\n\nstatic BUF: std::sync::Mutex<Vec<u8>> = std::sync::Mutex::new(Vec::new());\n\n#[unsafe(no_mangle)]\npub extern \"C\" fn nari_alloc(len: u32) -> u32 {\n    let mut buf = BUF.lock().unwrap_or_else(|e| e.into_inner());\n    *buf = vec![0; len as usize];\n    buf.as_ptr() as u32\n}\n\n#[unsafe(no_mangle)]\npub extern \"C\" fn nari_call() -> u64 {\n    let mut buf = BUF.lock().unwrap_or_else(|e| e.into_inner());\n    let input = std::mem::take(&mut *buf);\n    let mut at = 0;\n",
+    );
+    let mut args = Vec::new();
+    for (i, p) in x.inputs.iter().enumerate() {
+        let reader = match p.ty.as_str() {
+            "Text" | "UUID" => "text",
+            "Bool" => "boolean",
+            _ => "int",
+        };
+        out.push_str(&format!("    let a{i} = {reader}(&input, &mut at);\n"));
+        args.push(format!("a{i}"));
+    }
+    out.push_str(&format!(
+        "    let out = user::{}({});\n",
+        x.name,
+        args.join(", ")
+    ));
+    out.push_str(match x.returns.as_str() {
+        "Text" | "UUID" => "    *buf = String::into_bytes(out);\n",
+        "Bool" => "    *buf = vec![u8::from(out)];\n",
+        _ => "    *buf = i64::to_le_bytes(out).to_vec();\n",
+    });
+    out.push_str("    ((buf.as_ptr() as u64) << 32) | buf.len() as u64\n}\n\nfn take<'a>(input: &'a [u8], at: &mut usize, n: usize) -> &'a [u8] {\n    let bytes = &input[*at..*at + n];\n    *at += n;\n    bytes\n}\n\nfn int(input: &[u8], at: &mut usize) -> i64 {\n    i64::from_le_bytes(take(input, at, 8).try_into().unwrap())\n}\n\nfn boolean(input: &[u8], at: &mut usize) -> bool {\n    take(input, at, 1)[0] != 0\n}\n\nfn text(input: &[u8], at: &mut usize) -> String {\n    let len = u32::from_le_bytes(take(input, at, 4).try_into().unwrap()) as usize;\n    String::from_utf8(take(input, at, len).to_vec()).unwrap()\n}\n");
+    out
 }
 
 fn cols_const(e: &mut Emitter, idx: usize, ent: &Entity) {
@@ -417,39 +552,40 @@ fn action_fn(e: &mut Emitter, idx: usize, app: &App, a: &Action, ent_idx: usize)
         e.line(2, "}");
     }
     for s in &a.set {
-        if let (
-            Binding::Expr { expr },
-            Some(Type::Text {
-                min_length,
-                max_length,
-            }),
-        ) = (&s.binding, ent.field(&s.field).map(|f| &f.ty))
+        let Binding::Expr { expr } = &s.binding else {
+            continue;
+        };
+        e.line(
+            2,
+            &format!("let v_{} = {};", s.field, expr_rs(expr, a, ent, &vars)),
+        );
+        if let Some(Type::Text {
+            min_length,
+            max_length,
+        }) = ent.field(&s.field).map(|f| &f.ty)
         {
             e.line(
                 2,
                 &format!(
-                    "rt::check_text({}, {}, {min_length}, {max_length})?;",
+                    "rt::check_text({}, &v_{}, {min_length}, {max_length})?;",
                     rs(&s.field),
-                    expr_rs(expr, a, ent, &vars)
+                    s.field
                 ),
             );
         }
     }
-    let bind_for = |b: &Binding| -> String {
-        match b {
+    let bind_for = |s: &Assign| -> String {
+        match &s.binding {
             Binding::Input { input } => input_bind(
                 a.input(input).expect("validated input"),
                 &vars[input.as_str()],
             ),
             Binding::ActorId => "ctx.actor()".into(),
             Binding::Literal { value } => literal_bind(value),
-            Binding::Expr { expr } => {
-                let code = expr_rs(expr, a, ent, &vars);
-                match expr_base(expr, a, ent) {
-                    "Bool" => format!("i64::from({code})"),
-                    _ => code,
-                }
-            }
+            Binding::Expr { expr } => match expr_base(expr, a, ent) {
+                "Bool" => format!("i64::from(v_{})", s.field),
+                _ => format!("v_{}", s.field),
+            },
         }
     };
     if a.kind == ActionKind::Insert {
@@ -458,7 +594,7 @@ fn action_fn(e: &mut Emitter, idx: usize, app: &App, a: &Action, ent_idx: usize)
         for f in &ent.fields {
             col_names.push(q(&f.name));
             match a.set.iter().find(|s| s.field == f.name) {
-                Some(s) => binds.push(bind_for(&s.binding)),
+                Some(s) => binds.push(bind_for(s)),
                 None => binds.push(literal_bind(f.default.as_ref().expect("validated default"))),
             }
         }
@@ -479,7 +615,7 @@ fn action_fn(e: &mut Emitter, idx: usize, app: &App, a: &Action, ent_idx: usize)
         let mut binds = Vec::new();
         for (i, s) in a.set.iter().enumerate() {
             sets.push(format!("{} = ${}", q(&s.field), i + 1));
-            binds.push(bind_for(&s.binding));
+            binds.push(bind_for(s));
         }
         let n = binds.len();
         let sql = format!(
@@ -531,6 +667,18 @@ pub fn rust_main(c: &Compiled, fingerprint: &str) -> (String, Vec<Region>) {
     e.line(0, "use imanari_runtime as rt;");
     e.line(0, "use rt::serde_json::Value as Json;");
     e.line(0, "");
+    if app.extensions.iter().any(Extension::native) {
+        e.line(0, "mod ext {");
+        for x in app.extensions.iter().filter(|x| x.native()) {
+            e.line(1, &format!("pub mod {};", x.name));
+        }
+        e.line(0, "}");
+        e.line(0, "");
+    }
+    for x in &app.extensions {
+        e.region(&x.id, |e| extension_fn(e, x));
+        e.line(0, "");
+    }
     for (i, ent) in app.entities.iter().enumerate() {
         e.region(&ent.id, |e| cols_const(e, i, ent));
         e.line(0, "");
@@ -614,6 +762,17 @@ pub fn rust_main(c: &Compiled, fingerprint: &str) -> (String, Vec<Region>) {
     });
     e.line(0, "");
     e.line(0, "fn main() -> std::process::ExitCode {");
+    let wasm: Vec<String> = app
+        .extensions
+        .iter()
+        .filter(|x| !x.native())
+        .map(|x| format!("&EXT_{}", x.name.to_uppercase()))
+        .collect();
+    if !wasm.is_empty() {
+        e.line(1, &format!("if !rt::wasm::load(&[{}]) {{", wasm.join(", ")));
+        e.line(2, "return std::process::ExitCode::from(rt::EXIT_CONFIG);");
+        e.line(1, "}");
+    }
     e.line(1, "rt::run(&SPEC)");
     e.line(0, "}");
     (e.out, e.regions)
@@ -713,13 +872,22 @@ pub fn generate(c: &Compiled, package: &str) -> Generated {
             "[package]\nname = {}\nversion = \"0.1.0\"\nedition = \"2024\"\npublish = false\n\n[dependencies]\nimanari-runtime = {{ path = {}{} }}\n\n[profile.release]\ncodegen-units = 16\n\n[workspace]\n",
             toml_str(package),
             toml_str("../runtime"),
-            if c.app.identity.mode == "oidc" {
-                ", features = [\"oidc\"]"
-            } else {
-                ""
-            }
+            runtime_features(&c.app)
         ),
     );
+    for x in &c.app.extensions {
+        let source = c
+            .extension_sources
+            .get(&x.name)
+            .cloned()
+            .unwrap_or_default();
+        if x.native() {
+            files.insert(format!("app/src/ext/{}.rs", x.name), source);
+        } else {
+            files.insert(format!("ext/{}/lib.rs", x.name), wasm_shim(x));
+            files.insert(format!("ext/{}/user.rs", x.name), source);
+        }
+    }
     files.insert("runtime/Cargo.toml".into(), RUNTIME_MANIFEST.to_string());
     files.insert("runtime/src/lib.rs".into(), RUNTIME_SOURCE.to_string());
     files.insert(
@@ -741,6 +909,20 @@ pub fn generate(c: &Compiled, package: &str) -> Generated {
         files,
         regions,
         schema_fingerprint: fingerprint,
+    }
+}
+
+fn runtime_features(app: &App) -> String {
+    let mut features = Vec::new();
+    if app.identity.mode == "oidc" {
+        features.push("\"oidc\"");
+    }
+    if app.extensions.iter().any(|x| !x.native()) {
+        features.push("\"wasm\"");
+    }
+    match features.is_empty() {
+        true => String::new(),
+        false => format!(", features = [{}]", features.join(", ")),
     }
 }
 

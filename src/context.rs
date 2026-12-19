@@ -46,7 +46,8 @@ fn node_ir(c: &Compiled, id: &str) -> Option<Json> {
         .find(|e| e.id == id)
         .map(ir::to_json)
         .or_else(|| app.actions.iter().find(|a| a.id == id).map(ir::to_json))
-        .or_else(|| app.screens.iter().find(|s| s.id == id).map(ir::to_json));
+        .or_else(|| app.screens.iter().find(|s| s.id == id).map(ir::to_json))
+        .or_else(|| app.extensions.iter().find(|x| x.id == id).map(ir::to_json));
     if found.is_some() {
         return found;
     }
@@ -208,6 +209,35 @@ pub fn extract(
             &id,
             &kind,
             format!("direct dependency ({})", e.role),
+            true,
+            body,
+        );
+    }
+    for e in c
+        .graph
+        .edges
+        .iter()
+        .filter(|e| e.role == "calls" && inside(&e.from))
+    {
+        let mut body = source_block(c, src, &e.to).unwrap_or_else(|| format!("`{}`\n", e.to));
+        if let Some(x) = c.app.extensions.iter().find(|x| x.id == e.to) {
+            body.push_str(&format!(
+                "\nImplementation `{}` sha256 `{}` is not included. isolation = {}: {}.\n",
+                x.source,
+                x.sha256,
+                x.isolation,
+                if x.native() {
+                    "trusted in-process Rust that can exceed declared effects"
+                } else {
+                    "sandboxed WebAssembly with no host access and fixed fuel and memory limits"
+                }
+            ));
+        }
+        add(
+            &mut sections,
+            &e.to,
+            "extension",
+            "direct dependency (calls)".into(),
             true,
             body,
         );

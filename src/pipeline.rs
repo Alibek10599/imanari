@@ -135,6 +135,14 @@ pub fn compile_app(
     .map(|s| s.to_string())
     .collect();
     args.push(app_dir.join("Cargo.toml").to_string_lossy().into_owned());
+    crate::extensions::compile_wasm(c, &out.join("generated"), sandbox).map_err(|ds| {
+        let code = if ds.iter().any(|d| d.code == "E_TOOLCHAIN") {
+            3
+        } else {
+            1
+        };
+        (code, ds)
+    })?;
     let output = match sandbox {
         Some(sb) => {
             let tc = resolve_toolchain(&app_dir).map_err(tool_err)?;
@@ -195,9 +203,28 @@ pub fn compile_app(
                     .as_array()
                     .and_then(|s| s.iter().find(|s| s["is_primary"] == true));
                 let line = primary.and_then(|s| s["line_start"].as_u64()).unwrap_or(0) as usize;
-                let in_main = primary
+                let file = primary
                     .and_then(|s| s["file_name"].as_str())
-                    .is_some_and(|f| f.ends_with("src/main.rs"));
+                    .unwrap_or_default();
+                let in_main = file.ends_with("src/main.rs");
+                let extension = c
+                    .app
+                    .extensions
+                    .iter()
+                    .find(|x| file.ends_with(&format!("src/ext/{}.rs", x.name)));
+                if let Some(x) = extension {
+                    diags.push(
+                        Diagnostic::error(
+                            "E_EXTENSION_COMPILE",
+                            format!("extension {} failed to compile", x.name),
+                            &c.file,
+                            c.spans.get(&x.id).copied().unwrap_or_default(),
+                        )
+                        .node(&x.id)
+                        .details(rendered),
+                    );
+                    continue;
+                }
                 let d = match region_for(&generated.regions, line).filter(|_| in_main) {
                     Some(r) => Diagnostic::error(
                         "E_BACKEND_COMPILE",

@@ -60,6 +60,7 @@ pub enum ValueKind {
     Object(Vec<(Ident, Value)>),
     Unary(UnaryOp, Box<Value>),
     Binary(BinaryOp, Box<Value>, Box<Value>),
+    Call(Ident, Vec<Value>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -151,7 +152,7 @@ impl ValueKind {
             ValueKind::Reference(_) => "reference",
             ValueKind::Array(_) => "array",
             ValueKind::Object(_) => "object",
-            ValueKind::Unary(..) | ValueKind::Binary(..) => "expression",
+            ValueKind::Unary(..) | ValueKind::Binary(..) | ValueKind::Call(..) => "expression",
         }
     }
 }
@@ -584,6 +585,18 @@ impl Parser<'_> {
                 match id.name.as_str() {
                     "true" => ValueKind::Bool(true),
                     "false" => ValueKind::Bool(false),
+                    _ if self.peek() == Some('(') => {
+                        self.pos += 1;
+                        let mut args = Vec::new();
+                        while !self.eat(')')? {
+                            args.push(self.value(depth + 1)?);
+                            if !self.eat(',')? {
+                                self.expect(')')?;
+                                break;
+                            }
+                        }
+                        ValueKind::Call(id, args)
+                    }
                     _ => ValueKind::Symbol(id.name),
                 }
             }

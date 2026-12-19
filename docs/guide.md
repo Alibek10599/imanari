@@ -363,6 +363,83 @@ Multiplication binds tighter than addition, then comparisons, then `&&`, then `|
 
 A `require` block has a `check`, which must be a Bool expression, and a `message` for the person using the app. When a check is false the request ends with `422 RULE_FAILED`, the rule's name and the message, and nothing is saved. Rules run in name order, after sign-in, input validation, ownership and the revision check, so another user still gets `404` and a stale revision still gets `409`. Insert actions can have rules too, over their inputs. List actions cannot.
 
+## Extensions
+
+When the operators are not enough, write the function in Rust. This comes from [`examples/bookmarks`](../examples/bookmarks/bookmarks.nr):
+
+```nari
+extension slugify {
+  isolation = wasm;
+  returns = Text;
+
+  input title {
+    type = Text;
+  }
+}
+
+action save_bookmark {
+  kind = insert;
+  entity = Bookmark;
+  access = signed_in;
+
+  input title {
+    type = Text;
+    min_length = 1;
+    max_length = 120;
+  }
+
+  input url {
+    type = Text;
+    min_length = 8;
+    max_length = 2000;
+  }
+
+  require https_only {
+    check = is_https(@input.url);
+    message = "Use an https:// link.";
+  }
+
+  set = {
+    title: @input.title,
+    url: @input.url,
+    slug: slugify(@input.title),
+    owner: @actor.id,
+  };
+}
+```
+
+The body lives in `extensions/slugify.rs`, next to the `.nr` file:
+
+```rust
+pub fn slugify(title: String) -> String {
+    let mut slug = String::new();
+    for c in title.chars().flat_map(char::to_lowercase) {
+        if c.is_alphanumeric() {
+            slug.push(c);
+        } else if !slug.is_empty() && !slug.ends_with('-') {
+            slug.push('-');
+        }
+    }
+    while slug.ends_with('-') {
+        slug.pop();
+    }
+    slug.chars().take(80).collect()
+}
+```
+
+An extension takes its inputs in the order you declare them and returns one value. Text and UUID arrive as `String`, Int as `i64` and Bool as `bool`. The file is plain Rust with only the standard library: no crates, no `build.rs`, no other files. A call such as `slugify(@input.title)` works anywhere an expression does, including a `require` check.
+
+`isolation` decides how much you trust the code:
+
+| `isolation` | Runs as | Can do | Use it for |
+| --- | --- | --- | --- |
+| `wasm` (default) | A fresh WebAssembly sandbox per call, with fuel and memory limits | Compute from its arguments, nothing else | Everything you can, including code an agent wrote |
+| `native` | Rust compiled into the backend | Anything the backend process can do | Hot paths you have reviewed, where the sandbox costs too much |
+
+A `wasm` extension cannot read files, the clock, the network or environment variables, and the compiler refuses `include_str!`, `env!` and similar macros that would read the build machine. If it panics, loops forever or returns bad data, the request fails with `500 EXTENSION_FAILED` and nothing is saved. A `native` extension is caught when it panics, and that is all; the action's contract marks it `trust=in_process`, and `nari diff` reports a switch to `native` as a trust widening. Automated repair never edits extension files or adds calls to them.
+
+You need the WebAssembly target once: `rustup target add wasm32-unknown-unknown`.
+
 ## Screens
 
 A screen is one page. It has a `route`, a `title`, and a `query` that names a list action.
@@ -506,9 +583,9 @@ These are rejected with a diagnostic rather than half-supported:
 
 - Public or anonymous access, and sharing a record between users.
 - Delete actions, list filters and sorting.
-- Division, text operators other than equality, and functions inside expressions.
+- Division and text operators other than equality. Write an extension instead.
 - Floats, dates, nullable fields and references between entities.
-- Custom Rust or JavaScript, workflows and calls to external services.
+- Custom JavaScript, extensions with crate dependencies, workflows and calls to external services.
 - Mobile targets.
 
 For deployment with Docker, sign-in with OpenID Connect and the repair pipeline, continue with the [README](../README.md). For exact rules, see the [specification](spec.md).

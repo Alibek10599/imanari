@@ -286,6 +286,10 @@ fn build_image(p: &Project, c: &Compiled, repo: &str) -> Result<Json, Fail> {
     let out = artifacts::prepare(p).map_err(io)?;
     let package = pipeline::package_name(p, &c.app.name);
     pipeline::generate(&out, c, &package).map_err(io)?;
+    crate::extensions::compile_wasm(c, &out.join("generated"), None).map_err(|ds| {
+        let rendered: Vec<String> = ds.iter().map(|d| d.render()).collect();
+        (1, "E_EXTENSION_COMPILE", rendered.join("\n"))
+    })?;
     let deploy = out.join("deploy");
     artifacts::ensure_real_dir(&deploy).map_err(io)?;
     let channel = toolchain_channel();

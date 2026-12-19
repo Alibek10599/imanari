@@ -16,6 +16,8 @@ pub struct App {
     pub targets: Vec<String>,
     pub identity: Identity,
     pub entities: Vec<Entity>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub extensions: Vec<Extension>,
     pub actions: Vec<Action>,
     pub screens: Vec<Screen>,
     pub runtime: Runtime,
@@ -141,6 +143,40 @@ impl ActionKind {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Param {
+    pub id: String,
+    pub name: String,
+    #[serde(rename = "type")]
+    pub ty: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Extension {
+    pub id: String,
+    pub name: String,
+    pub isolation: String,
+    pub inputs: Vec<Param>,
+    pub returns: String,
+    pub source: String,
+    pub sha256: String,
+}
+
+impl Extension {
+    pub fn native(&self) -> bool {
+        self.isolation == "native"
+    }
+}
+
+pub fn base_name(ty: &str) -> &'static str {
+    match ty {
+        "Text" => "Text",
+        "Bool" => "Bool",
+        "UUID" => "UUID",
+        _ => "Int",
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Input {
     pub id: String,
     pub name: String,
@@ -178,6 +214,11 @@ pub enum Expr {
         left: Box<Expr>,
         right: Box<Expr>,
     },
+    Call {
+        extension: String,
+        args: Vec<Expr>,
+        returns: String,
+    },
 }
 
 impl Expr {
@@ -189,6 +230,7 @@ impl Expr {
                 left.visit(f);
                 right.visit(f);
             }
+            Expr::Call { args, .. } => args.iter().for_each(|a| a.visit(f)),
             _ => {}
         }
     }
@@ -216,18 +258,29 @@ impl Expr {
     pub fn computes(&self) -> bool {
         let mut found = false;
         self.visit(&mut |e| {
-            found |= matches!(
-                e,
+            found |= match e {
                 Expr::Unary {
-                    op: UnaryOp::Neg,
-                    ..
-                } | Expr::Binary {
+                    op: UnaryOp::Neg, ..
+                }
+                | Expr::Binary {
                     op: BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul,
                     ..
-                }
-            );
+                } => true,
+                Expr::Call { returns, .. } => returns == "Int",
+                _ => false,
+            };
         });
         found
+    }
+
+    pub fn calls(&self) -> BTreeSet<String> {
+        let mut out = BTreeSet::new();
+        self.visit(&mut |e| {
+            if let Expr::Call { extension, .. } = e {
+                out.insert(extension.clone());
+            }
+        });
+        out
     }
 }
 
@@ -391,6 +444,10 @@ impl App {
         self.actions.iter().find(|a| a.name == name)
     }
 
+    pub fn extension(&self, name: &str) -> Option<&Extension> {
+        self.extensions.iter().find(|x| x.name == name)
+    }
+
     pub fn action_entity(&self, a: &Action) -> &Entity {
         self.entity(&a.entity)
             .expect("validated IR resolves every action entity")
@@ -442,6 +499,19 @@ pub struct Compiled {
     pub source_sha256: String,
     pub semantic_sha256: String,
     pub graph_sha256: String,
+    pub file_sha256: String,
+    pub extension_sources: BTreeMap<String, String>,
+}
+
+pub fn source_hash(file_sha256: &str, extensions: &BTreeMap<String, String>) -> String {
+    if extensions.is_empty() {
+        return file_sha256.to_string();
+    }
+    let mut all = format!("{file_sha256}\n");
+    for (name, src) in extensions {
+        all.push_str(&format!("{name} {}\n", sha256_hex(src.as_bytes())));
+    }
+    sha256_hex(all.as_bytes())
 }
 
 pub fn sha256_hex(bytes: &[u8]) -> String {
@@ -518,6 +588,18 @@ pub fn graph_hash(g: &Graph) -> String {
 }
 
 impl Compiled {
+    pub fn attach_extensions(&mut self, sources: BTreeMap<String, String>) {
+        for x in &mut self.app.extensions {
+            x.sha256 = sources
+                .get(&x.name)
+                .map(|s| sha256_hex(s.as_bytes()))
+                .unwrap_or_default();
+        }
+        self.semantic_sha256 = semantic_hash(&self.app);
+        self.source_sha256 = source_hash(&self.file_sha256, &sources);
+        self.extension_sources = sources;
+    }
+
     pub fn ir_json(&self) -> Json {
         let mut forward: BTreeMap<&str, Vec<String>> = BTreeMap::new();
         let mut reverse: BTreeMap<&str, Vec<String>> = BTreeMap::new();

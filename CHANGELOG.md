@@ -13,6 +13,13 @@ All notable changes to Imanari are documented here. The format follows [Keep a C
 - Typed expressions. A `set` value can be computed with `+`, `-`, `*`, comparisons, `&&`, `||`, `!` and parentheses over literals, `@input.NAME` and, in update actions, `@record.FIELD` (the stored record, read inside the transaction). Types never convert implicitly, and integer arithmetic that leaves the safe range fails the request with `422 OUT_OF_RANGE`.
 - `require NAME { check = ...; message = "..."; }` rules on insert and update actions. A false check ends the request with `422 RULE_FAILED`, the rule's name and its message, and nothing is written. Rules run after the ownership and revision checks and cannot be edited by the repair pipeline.
 - `examples/counter`, an app that uses both.
+- Extensions: `extension NAME { ... }` declares a pure function whose body is the Rust file `extensions/NAME.rs`, callable from any expression. The default `isolation = wasm` runs each call in a fresh WebAssembly sandbox with no host access and fixed fuel, memory and output limits. `isolation = native` compiles the function into the backend as trusted code. A failed call returns `500 EXTENSION_FAILED` and writes nothing. Extension sources count toward `source_sha256`, so editing one makes plans and repair candidates stale.
+- `examples/bookmarks`, an app with two sandboxed extensions.
+- The toolchain pin includes the `wasm32-unknown-unknown` target.
+
+### Fixed
+
+- Docker releases no longer fail now and then because nginx reloads before the proxy container has written its PID file.
 - A language guide, `docs/guide.md`, and a hello-world example in `examples/hello`.
 
 ## [0.3.0] - 2026-11-23

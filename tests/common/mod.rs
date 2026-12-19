@@ -53,8 +53,16 @@ pub fn example(name: &str) -> Built {
         let p = entry.unwrap().path();
         std::fs::copy(&p, dir.join("acceptance").join(p.file_name().unwrap())).unwrap();
     }
+    if from.join("extensions").is_dir() {
+        std::fs::create_dir_all(dir.join("extensions")).unwrap();
+        for entry in std::fs::read_dir(from.join("extensions")).unwrap() {
+            let p = entry.unwrap().path();
+            std::fs::copy(&p, dir.join("extensions").join(p.file_name().unwrap())).unwrap();
+        }
+    }
     let project = Project::locate(Some(dir)).unwrap();
-    let (compiled, _) = imanari::compile(&src, &project.file_name).expect("example compiles");
+    let (mut compiled, _) = imanari::compile(&src, &project.file_name).expect("example compiles");
+    imanari::extensions::attach(&project.dir, &mut compiled).expect("extension sources load");
     let built = imanari::pipeline::build_in(&project, &compiled, Path::new(SHARED_TARGET))
         .unwrap_or_else(|(_, d)| panic!("build failed: {d:#?}"));
     Built {

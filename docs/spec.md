@@ -30,7 +30,7 @@ The reference application is Fieldwork: two users can create, list, and complete
 
 1. Production web: real identity adapter, PostgreSQL, migration compatibility, a single deployment adapter, telemetry and staged releases. Delivered in tool version 0.3 (D16–D21 in [decisions](decisions.md)).
 2. Mobile: generated SwiftUI and Kotlin Compose views, shared generated API contracts, native extension boundaries, compatibility with older clients, and explicit offline policies.
-3. Extended language: typed business expressions and trusted native extensions, then durable workflows and external adapters. Typed expressions and `require` rules are implemented (D22); the rest is not.
+3. Extended language: typed business expressions and trusted native extensions, then durable workflows and external adapters. Typed expressions and `require` rules (D22) and pure-function extensions (D23) are implemented; durable workflows and external adapters are not.
 4. Adaptive operations: canary deployment, external operational repair, evidence-based recovery selection, and narrowly scoped automatic repair releases.
 
 Do not implement all future releases before making 0.1 usable. Their requirements constrain interfaces; they do not justify speculative frameworks.
@@ -65,20 +65,21 @@ compare     = sum, (("==" | "!=" | "<" | "<=" | ">" | ">="), sum)* ;
 sum         = product, (("+" | "-"), product)* ;
 product     = unary, ("*", unary)* ;
 unary       = ("!" | "-"), unary | primary ;
-primary     = string | integer | boolean | symbol | reference | array | object | "(", value, ")" ;
+primary     = string | integer | boolean | call | symbol | reference | array | object | "(", value, ")" ;
+call        = identifier, "(", [value, (",", value)*, [","]], ")" ;
 symbol      = identifier ;
 reference   = "@", identifier, (".", identifier)* ;
 array       = "[", [value, (",", value)*, [","]], "]" ;
 object      = "{", [identifier, ":", value, (",", identifier, ":", value)*, [","]], "}" ;
 ```
 
-Identifiers are ASCII `[A-Za-z_][A-Za-z0-9_]*`. Strings use JSON string escaping. Integers use JSON integer syntax, no fractions/exponents. Booleans are `true`/`false`; they are reserved and cannot name symbols. Whitespace and `//` line comments are ignored outside strings. Binary operators associate to the left, and an operator chain counts toward the nesting limit. No interpolation, imports, macros, shell expansion, or executable strings. Duplicate keys, duplicate names in a scope, unknown keys, and unknown blocks are errors. All AST nodes retain byte spans and file paths.
+Identifiers are ASCII `[A-Za-z_][A-Za-z0-9_]*`. Strings use JSON string escaping. Integers use JSON integer syntax, no fractions/exponents. Booleans are `true`/`false`; they are reserved and cannot name symbols. Whitespace and `//` line comments are ignored outside strings. Binary operators associate to the left, and an operator chain counts toward the nesting limit. In a `call` the `(` follows the identifier with no space between them. No interpolation, imports, macros, shell expansion, or executable strings. Duplicate keys, duplicate names in a scope, unknown keys, and unknown blocks are errors. All AST nodes retain byte spans and file paths.
 
 One app file is sufficient in 0.1. Logical graph nodes, not file boundaries, determine context. The parser must impose limits: 1 MiB source, nesting depth 64, and 10,000 declarations. A configurable trusted limit is allowed later; input cannot raise its own limits.
 
 ### 5.2 Schema and typing
 
-The only app property is `targets`, exactly `[web]` in 0.1. Supported top-level blocks are `identity`, `entity`, `action`, `screen`, `runtime`, `recovery`, and `repair`. Exactly one identity, runtime, recovery, and repair block is required; other blocks may repeat with unique names. IDs are `app-name/kind/name`; nested IDs append their kind/name. Names are stable identifiers, not generated line-number IDs. Renames are removals plus additions in 0.1.
+The only app property is `targets`, exactly `[web]` in 0.1. Supported top-level blocks are `identity`, `entity`, `extension`, `action`, `screen`, `runtime`, `recovery`, and `repair`. Exactly one identity, runtime, recovery, and repair block is required; other blocks may repeat with unique names. IDs are `app-name/kind/name`; nested IDs append their kind/name. Names are stable identifiers, not generated line-number IDs. Renames are removals plus additions in 0.1.
 
 Field and input blocks have `type` in `Text | Bool | UUID | Int`. Text permits `min_length` and `max_length`, counted in Unicode scalar values; default bounds are 0..4096. Integers are restricted to the JavaScript-safe inclusive range ±9,007,199,254,740,991 and stored as checked Rust integers. UUIDs have canonical lowercase string representation. No implicit casts, nullable values, floats, arbitrary references, or user-defined pointers. All inputs are required; `default` is allowed on entity fields only and must match the type and constraints. HTTP requests containing unknown input fields are rejected.
 
@@ -113,7 +114,20 @@ An insert or update action may contain `require NAME { check = <Bool expression>
 
 An update that uses an expression or a rule reads the record first, with the same id and owner predicate, and its write still checks id, owner and expected revision atomically, so a value computed from a record that changed in between is never stored.
 
-0.1 has no arbitrary user Rust or JavaScript function bodies. These operations and expressions are the executable language subset, not the final limit of Imanari. Later native extensions must declare effects; an in-process Rust declaration alone cannot enforce capabilities against malicious code.
+#### Extensions
+
+An `extension NAME { isolation; returns; input* }` block declares a pure function whose body is the Rust file `extensions/NAME.rs` next to the `.nr` file ([D23](decisions.md)). `returns` and each input's `type` are `Text`, `Bool`, `UUID` or `Int`. Inputs are positional, in declaration order, at most 16. The file defines `pub fn NAME(...)` with owned parameters (`String` for Text and UUID, `bool`, `i64`) and returns the matching owned type. It is one std-only file: no dependencies, build scripts or other modules. NAME must not be a Rust keyword.
+
+A call `NAME(arg, ...)` is an expression of the declared return type and may appear wherever an expression may. Arguments must match the input types exactly. A call reads only its arguments; it cannot see the database, the request or the actor.
+
+`isolation` is `wasm` (the default) or `native`:
+
+- `wasm` compiles the file to `wasm32-unknown-unknown` and runs each call in a fresh WebAssembly instance with no imports, 20,000,000 units of fuel, 32 MiB of memory and 1 MiB of output. The source may not use `include!`, `include_str!`, `include_bytes!`, `env!`, `option_env!`, `macro_rules!` or out-of-line modules, and a module with any import is refused at startup. The extension can therefore compute only from its arguments.
+- `native` compiles the file into the backend and calls it in process. It is trusted code: `forbid(unsafe_code)` still applies and a panic is caught, but nothing stops it from using files, the network or the environment. The action's inferred effects mark it `trust=in_process`.
+
+A trap, exhausted fuel, a memory limit, malformed output, a panic or a non-canonical UUID result fails the request with `500 EXTENSION_FAILED`; an Int result outside the safe range fails it with `422 OUT_OF_RANGE`. Nothing is written either way. Extension source hashes are part of `semantic_sha256` and `source_sha256`. Repair patches cannot edit extension files, declarations or the calls an action makes.
+
+There are still no arbitrary JavaScript function bodies, and an in-process Rust extension cannot be held to its declared effects; only `wasm` isolation is a boundary.
 
 ### 5.3 Screens
 
@@ -159,7 +173,7 @@ This is a local development convenience, not protection from a hostile user or m
 
 All actions use `POST /api/actions/<action-name>` with a JSON input object. Mutation requests carry an `Idempotency-Key` header. List requests are read-only even though their transport is POST. Responses are `{data, request_id}` or `{error: {code, message, field?, rule?}, request_id}`. Never include database errors, secrets, or stack traces in public error messages.
 
-Error mapping: malformed/invalid input→400; missing or invalid session→401; absent or inaccessible record→404; revision or idempotency conflict→409; a failed `require` rule or an out-of-range computed value→422; limit exceeded→429; temporary unavailable→503; internal failure→500. Ownership failures and missing records share the same public result. Do not report operation success until the transaction commits.
+Error mapping: malformed/invalid input→400; missing or invalid session→401; absent or inaccessible record→404; revision or idempotency conflict→409; a failed `require` rule or an out-of-range computed value→422; a failed extension call→500 `EXTENSION_FAILED`; limit exceeded→429; temporary unavailable→503; internal failure→500. Ownership failures and missing records share the same public result. Do not report operation success until the transaction commits.
 
 Generate parameterized SQL. Author identifiers must pass lexical validation and still be quoted by the backend adapter. Ownership filters must appear inside the actual select/update predicate; client filtering is insufficient. Updates atomically check id, owner, and expected_revision, then increment revision; overflow is an error. Use transactions to combine the operation, revision change, and successful idempotency receipt.
 
@@ -243,7 +257,7 @@ These are roadmap contracts, not 0.1 implementation requirements. Version 0.3 im
 - Native mobile binaries follow platform distribution requirements. Remote repair cannot assume arbitrary native code replacement on already-installed devices; server recovery, declared remote configuration, or a new client release may be required.
 - Workflows persist versioned state and effect receipts. Recovery is at-least-once unless an adapter supplies stronger guarantees. External effects require idempotency or reconciliation; exactly-once execution cannot be inferred from a workflow log.
 - Third-party services can participate through typed adapters and observability even if their code is unavailable. Healing is limited to the adapter's actual controls. An opaque service cannot be promised arbitrary internal repair.
-- Native extensions expose typed owned values, no user raw pointers, and explicit allocation/error behavior. Trusted in-process extensions can exceed declared effects; untrusted extensions require a real isolation boundary. Browser client validation is never the authoritative backend policy.
+- Native extensions expose typed owned values, no user raw pointers, and explicit allocation/error behavior. Trusted in-process extensions can exceed declared effects; untrusted extensions require a real isolation boundary. Pure-function extensions implement this with `isolation = wasm` as the boundary and `isolation = native` as the trusted case (D23). Browser client validation is never the authoritative backend policy.
 
 ## 11. CLI contract
 

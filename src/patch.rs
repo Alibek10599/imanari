@@ -1,6 +1,7 @@
 use crate::ir::{self, Compiled};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
+use std::collections::BTreeMap;
 
 pub const SCHEMA: &str = "nari-patch/0.1";
 
@@ -77,7 +78,12 @@ pub fn classify_path(file: &str, project_file: &str) -> Result<(), Rejected> {
     forbidden("only the project's .nr source may be edited")
 }
 
-pub fn apply_text(p: &Patch, project_file: &str, src: &str) -> Result<String, Rejected> {
+pub fn apply_text(
+    p: &Patch,
+    project_file: &str,
+    src: &str,
+    extensions: &BTreeMap<String, String>,
+) -> Result<String, Rejected> {
     if p.schema != SCHEMA {
         return Err(reject(
             "PATCH_INVALID",
@@ -90,7 +96,7 @@ pub fn apply_text(p: &Patch, project_file: &str, src: &str) -> Result<String, Re
     for e in &p.edits {
         classify_path(&e.file, project_file)?;
     }
-    if ir::sha256_hex(src.as_bytes()) != p.base_source_sha256 {
+    if ir::source_hash(&ir::sha256_hex(src.as_bytes()), extensions) != p.base_source_sha256 {
         return Err(reject(
             "PATCH_STALE",
             "source changed since the patch was captured; recapture context and re-propose",
@@ -156,7 +162,14 @@ pub fn check_scope(
     if b != c {
         let mut changed = Vec::new();
         for key in [
-            "identity", "runtime", "recovery", "repair", "targets", "entities", "screens",
+            "identity",
+            "runtime",
+            "recovery",
+            "repair",
+            "targets",
+            "entities",
+            "screens",
+            "extensions",
         ] {
             if b[key] != c[key] {
                 changed.push(key.to_string());
