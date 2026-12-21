@@ -375,6 +375,14 @@ fn snapshot(p: &Project, src: &str, ws: &Path, tests: &[ProtectedTest]) -> Resul
     Ok(protected)
 }
 
+struct RemoveOnDrop(PathBuf);
+
+impl Drop for RemoveOnDrop {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
 fn clone_cache(from: &Path, to: &Path) {
     if from.is_dir() && !to.exists() {
         let _ = Command::new("/bin/cp")
@@ -572,6 +580,7 @@ pub fn run(
     }
     fs::create_dir_all(&ws).map_err(|e| e.to_string())?;
     let ws = fs::canonicalize(&ws).map_err(|e| e.to_string())?;
+    let _build = RemoveOnDrop(ws.join("target"));
     let mut task = TaskRecord::new(
         &store.repair_id,
         &format!("repair {sig}"),
@@ -924,6 +933,7 @@ pub fn apply(
     }
     fs::create_dir_all(&ws).map_err(|e| e.to_string())?;
     let ws = fs::canonicalize(&ws).map_err(|e| e.to_string())?;
+    let _build = RemoveOnDrop(ws.join("target"));
     let protected = snapshot(p, src, &ws, &tests)?;
     let sb = Sandbox {
         workspace: ws.clone(),

@@ -16,11 +16,39 @@ pub struct Built {
 }
 
 pub fn scratch(name: &str) -> PathBuf {
-    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
-        .join("nari-tests")
-        .join(format!("{name}-{}", imanari::random_hex(4)));
+    let dir = run_dir().join(format!("{name}-{}", imanari::random_hex(4)));
     std::fs::create_dir_all(&dir).unwrap();
     dir
+}
+
+fn run_dir() -> &'static Path {
+    static RUN: OnceLock<(PathBuf, std::fs::File)> = OnceLock::new();
+    &RUN.get_or_init(|| {
+        let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("nari-tests");
+        std::fs::create_dir_all(&root).unwrap();
+        let id = format!("run-{}", imanari::random_hex(8));
+        let held = std::fs::File::create_new(root.join(format!("{id}.lock"))).unwrap();
+        held.lock().unwrap();
+        for entry in std::fs::read_dir(&root).unwrap().flatten() {
+            let lock = entry.path();
+            if lock.extension().is_none_or(|x| x != "lock") || lock.file_stem() == Some(id.as_ref())
+            {
+                continue;
+            }
+            let ended = std::fs::File::open(&lock).is_ok_and(|f| f.try_lock().is_ok());
+            if ended {
+                let dir = lock.with_extension("");
+                let _ = std::process::Command::new("chmod")
+                    .args(["-R", "u+w"])
+                    .arg(&dir)
+                    .output();
+                let _ = std::fs::remove_dir_all(&dir);
+                let _ = std::fs::remove_file(&lock);
+            }
+        }
+        (root.join(id), held)
+    })
+    .0
 }
 
 pub fn write_project(name: &str, src: &str) -> Project {

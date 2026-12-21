@@ -4,6 +4,10 @@ All notable changes to Imanari are documented here. The format follows [Keep a C
 
 ## [Unreleased]
 
+### Fixed
+
+- `nari repair` deletes the sandbox build directory of each attempt and apply when it finishes. Each one used to stay under `.nari/repair` and take several GB.
+
 ## [0.4.0] - 2026-12-20
 
 ### Changed
