@@ -1,3 +1,5 @@
+mod common;
+
 use imanari::diag::Diagnostic;
 use imanari::{compile, format_source, ir};
 
@@ -562,9 +564,7 @@ fn graph_matches_committed_snapshot() {
 
 #[test]
 fn init_creates_a_checked_project_and_never_overwrites() {
-    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
-        .join(format!("init-{}", imanari::random_hex(4)));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = common::scratch("init");
     let run = |args: &[&str]| {
         std::process::Command::new(env!("CARGO_BIN_EXE_nari"))
             .args(["--project", dir.to_str().unwrap()])
