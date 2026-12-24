@@ -31,7 +31,7 @@ The reference application is Fieldwork: two users can create, list, and complete
 1. Production web: real identity adapter, PostgreSQL, migration compatibility, a single deployment adapter, telemetry and staged releases. Delivered in tool version 0.3 (D16–D21 in [decisions](decisions.md)).
 2. Mobile: generated SwiftUI and Kotlin Compose views, shared generated API contracts, native extension boundaries, compatibility with older clients, and explicit offline policies.
 3. Extended language: typed business expressions and trusted native extensions, then durable workflows and external adapters. Typed expressions and `require` rules (D22), pure-function extensions (D23), durable workflows over the app's own actions (D24) and outbound adapters called from workflow steps (D25) are implemented. Delivered in tool version 0.4.
-4. Adaptive operations: canary deployment, external operational repair, evidence-based recovery selection, and narrowly scoped automatic repair releases.
+4. Adaptive operations: canary deployment, external operational repair, evidence-based recovery selection, and narrowly scoped automatic repair releases. Canary deployment is implemented (D26).
 
 Do not implement all future releases before making 0.1 usable. Their requirements constrain interfaces; they do not justify speculative frameworks.
 
@@ -157,6 +157,8 @@ Generate loading, empty, error, and success states; prevent double submission wh
 
 `repair` declares `mode = isolated`, `max_attempts` (0..3), `editable_actions` (action symbols), and `automatic_release = false`. Only `set` bindings on listed actions are editable in the 0.1 repair demonstration. Policy itself, permissions, schemas, UI, runtime configuration, acceptance tests, and dependency files are protected. Normal developer changes remain possible through the normal checked build workflow.
 
+`canary`, optional and at most one, declares how a release is promoted ([D26](decisions.md)): `traffic_percent` (1..50), `window_seconds` (5..3600), `min_requests` (1..1000000, per color within the window), `max_server_error_increase` and `max_rejection_increase` (0..100 percentage points over the baseline's share) and `max_latency_ratio_percent` (100..1000). Like `recovery` and `repair`, it is protected from repair patches.
+
 ## 6. Compiler, graph, and artifacts
 
 Pipeline: parse → validate schema/types/references → construct typed IR → compute dependency graph → emit native backend and web files → compile → package manifest. Diagnostics must identify the originating Imanari span even when Rust compilation fails; include raw generated compiler output as additional detail.
@@ -261,7 +263,7 @@ Initially, learning is retrieval and outcome accounting. Exact compatible failur
 These are roadmap contracts, not 0.1 implementation requirements. Version 0.3 implements the first three for one Docker deployment adapter, with blue-green releases instead of canary promotion (D19, D21):
 
 - Production plans must show concrete resources, authentication mode, secret references, connectivity, schema transitions, artifact digests, and estimated costs with the basis/date of estimates. Apply exactly a reviewed plan with drift checks. Reject development identity or unknown required adapters.
-- Releases use immutable artifacts and readiness gates. Canary promotion requires a declared observation window, minimum evidence volume, correct-behavior checks, and comparison against baseline, not only fewer errors. Missing evidence prevents promotion.
+- Releases use immutable artifacts and readiness gates. Canary promotion requires a declared observation window, minimum evidence volume, correct-behavior checks, and comparison against baseline, not only fewer errors. Missing evidence prevents promotion. The `canary` policy block and `nari release` implement this for the Docker adapter (D26).
 - Database changes follow expand/migrate/contract where needed. Destructive changes and data repair need separate authority. Compatibility must be checked before reverting a binary; database rollback is not assumed.
 - Mobile clients carry contract versions. Backend changes must account for installed older clients. Offline writes require explicit queue, idempotency, conflict-resolution, and retention semantics. Do not label an operation offline-safe without them.
 - Native mobile binaries follow platform distribution requirements. Remote repair cannot assume arbitrary native code replacement on already-installed devices; server recovery, declared remote configuration, or a new client release may be required.
@@ -289,7 +291,7 @@ All commands accept `--project PATH` and `--json`; default project is the curren
 | `nari apply-repair ID --candidate HASH` | Explicitly apply validated local candidate after rechecks |
 | `nari bench` | Reproducible compiler/runtime/context benchmark report |
 | `nari plan [--production]` | Build the app image and write a reviewable, hash-named deployment plan |
-| `nari release PLAN` | Apply exactly that plan after drift checks, blue-green behind a proxy |
+| `nari release PLAN` | Apply exactly that plan after drift checks, blue-green behind a proxy, as a canary first when the app declares one |
 
 Mobile build targets return explicit unsupported-feature errors until their milestone exists. `plan` needs Docker; a production plan also needs `mode = oidc` and an https public URL. `nari check` remains offline after installing the CLI. `build` may need dependency installation initially, and must report that distinctly from source validation failure.
 

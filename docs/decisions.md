@@ -193,3 +193,19 @@ The choices that matter:
 The lease on a claimed step covers the longest adapter timeout as well as the request timeout. Metrics and `nari status` count adapter answers by status.
 
 Not done here: reading responses, GET and DELETE operations, request signing other than bearer tokens, reconciliation for receivers that cannot deduplicate, and inbound webhooks.
+
+## D26 Canary releases: a declared share of clients, a window, and evidence from both colors
+
+Roadmap item 4 starts with canary deployment. Spec §10 says promotion needs a declared observation window, a minimum evidence volume, correct-behavior checks and a comparison against the baseline, and that missing evidence prevents promotion. Blue-green (D21) moved every client at once on the strength of a health check, so a version that started cleanly and then refused valid requests reached everyone.
+
+The choices that matter:
+
+- **The policy is source.** An optional `canary NAME { traffic_percent; window_seconds; min_requests; max_server_error_increase; max_rejection_increase; max_latency_ratio_percent; }` block. It is part of the policy hash, `nari diff` lists a change to it as release authority, and a repair patch cannot touch it. There is no command-line switch to loosen it for one release.
+- **The split is by client, in nginx.** `split_clients` hashes the client address, `X-Forwarded-For` and the user agent, so one client stays on one color for the whole window and never loads a page from one version and posts to the other. A client can pick its bucket by changing those headers. That is harmless, because both colors are reviewed releases of the same app.
+- **Evidence comes from the colors, not the proxy.** Every release now starts its color with a random owner token. The release reads `/_nari/metrics` (D17) from both colors inside the Docker network before it splits traffic and again when the window ends, and compares the differences. A color released before this version has no token, so the plan says `blue_green` with the reason, as it does for a first release, where there is nothing to compare against.
+- **Six checks, all required.** The canary keeps answering `/_nari/health` with the planned source hash. Neither color restarts. Both serve at least `min_requests` action requests. The canary's 5xx share and its 4xx share are within the declared number of percentage points of the baseline's. Its p95 latency bucket is within the declared ratio of the baseline's. The 4xx comparison is the correct-behavior check: a version that wrongly refuses requests shows up as more rejections, not as errors.
+- **No evidence, no promotion.** A window that ends with too few requests is `canary_rejected` with `insufficient evidence`, exactly like a failed check: the proxy routes everything back and the new color is removed. The release record keeps the numbers and each check's result.
+
+`nari release` blocks for the window, which is why it is capped at an hour. If the command is killed during the window, the proxy keeps splitting. The plan's observed state records the leftover canary, and the next release routes everything to the active color before it replaces the leftover. Latency is compared by histogram bucket, so small differences inside one bucket are invisible and a ratio below 250 can fail on adjacent buckets. Workflow outcomes are not compared, because both colors work the same queue.
+
+Acceptance impact: none for 0.1. Apps without a `canary` block keep their hashes, graph and blue-green releases. `tests/deploy.rs` runs a canary against a real Docker engine three times: without traffic (rejected for missing evidence), with traffic on both colors (promoted, baseline retired), and with a version whose rule refuses every request (rejected on the rejection share while the baseline keeps serving). The verdict has unit tests.

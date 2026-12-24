@@ -424,3 +424,315 @@ fn docker_blue_green_releases_switch_without_dropping_requests() {
         format!("0.0.0.0:{port}:{port}/tcp")
     );
 }
+
+fn request_as(
+    port: u16,
+    agent: &str,
+    method: &str,
+    path: &str,
+    extra: &[(&str, &str)],
+    body: &Value,
+) -> http::Response {
+    let origin = format!("http://127.0.0.1:{port}");
+    let mut headers = vec![
+        ("User-Agent", agent),
+        ("Content-Type", "application/json"),
+        ("Origin", origin.as_str()),
+    ];
+    headers.extend_from_slice(extra);
+    let text = if method == "GET" {
+        String::new()
+    } else {
+        body.to_string()
+    };
+    http::request(port, method, path, &headers, text.as_bytes(), TIMEOUT).unwrap()
+}
+
+fn cookie_of(r: &http::Response, name: &str) -> String {
+    let value = r.cookies().into_iter().find(|(k, _)| k == name).unwrap().1;
+    format!("{name}={value}")
+}
+
+fn session_as(container: &str, port: u16, agent: &str) -> Session {
+    let out = Command::new("docker")
+        .args(["logs", container])
+        .output()
+        .unwrap();
+    let logs = String::from_utf8_lossy(&out.stdout);
+    let token = logs
+        .lines()
+        .filter_map(|l| l.strip_prefix("NARI_BOOTSTRAP "))
+        .next_back()
+        .and_then(|url| url.rsplit("#bootstrap=").next())
+        .unwrap()
+        .to_string();
+    let r = request_as(
+        port,
+        agent,
+        "POST",
+        "/_nari/bootstrap",
+        &[],
+        &json!({ "token": token }),
+    );
+    assert_eq!(r.status, 200, "{:?}", r.json());
+    let dev = cookie_of(&r, "nari_dev");
+    let s = request_as(
+        port,
+        agent,
+        "GET",
+        "/_nari/session",
+        &[("Cookie", &dev)],
+        &Value::Null,
+    );
+    let csrf = s.json()["data"]["dev"]["csrf"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let r = request_as(
+        port,
+        agent,
+        "POST",
+        "/_nari/dev/select",
+        &[("Cookie", &dev), ("X-Nari-CSRF", &csrf)],
+        &json!({ "user": "a" }),
+    );
+    let cookie = cookie_of(&r, "nari_session");
+    let s = request_as(
+        port,
+        agent,
+        "GET",
+        "/_nari/session",
+        &[("Cookie", &cookie)],
+        &Value::Null,
+    );
+    let user = &s.json()["data"]["user"];
+    Session {
+        cookie,
+        csrf: user["csrf"].as_str().unwrap().to_string(),
+        actor: user["id"].as_str().unwrap().to_string(),
+    }
+}
+
+fn source_as(port: u16, agent: &str) -> String {
+    let r = request_as(port, agent, "GET", "/_nari/health", &[], &Value::Null);
+    assert_eq!(r.status, 200, "the proxy answers every client");
+    r.json()["source_sha256"].as_str().unwrap().to_string()
+}
+
+struct Split {
+    canary_session: Session,
+    baseline: BTreeSet<u16>,
+    canary: BTreeSet<u16>,
+}
+
+fn drive_split(
+    port: u16,
+    canary_container: String,
+    canary_sha: String,
+    baseline_session: Session,
+    action: &'static str,
+) -> std::thread::JoinHandle<Split> {
+    std::thread::spawn(move || {
+        let agents: Vec<String> = (0..40).map(|i| format!("canary-test-{i}")).collect();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(300);
+        let (to_canary, to_baseline) = loop {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the proxy never split traffic"
+            );
+            if !agents.iter().any(|a| source_as(port, a) == canary_sha) {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                continue;
+            }
+            let on_canary: Vec<bool> = agents
+                .iter()
+                .map(|a| source_as(port, a) == canary_sha)
+                .collect();
+            let pick = |want: bool| on_canary.iter().position(|c| *c == want);
+            if let (Some(c), Some(b)) = (pick(true), pick(false)) {
+                break (agents[c].clone(), agents[b].clone());
+            }
+        };
+        let canary_session = session_as(&canary_container, port, &to_canary);
+        let send = |agent: &str, s: &Session, i: usize| {
+            let key = format!("{agent}-{i}-{}", imanari::random_hex(4));
+            request_as(
+                port,
+                agent,
+                "POST",
+                &format!("/api/actions/{action}"),
+                &[
+                    ("Cookie", &s.cookie),
+                    ("X-Nari-CSRF", &s.csrf),
+                    ("Idempotency-Key", &key),
+                ],
+                &json!({ "title": format!("task {i}") }),
+            )
+            .status
+        };
+        let mut split = Split {
+            canary_session: canary_session.clone(),
+            baseline: BTreeSet::new(),
+            canary: BTreeSet::new(),
+        };
+        for i in 0..25 {
+            split
+                .baseline
+                .insert(send(&to_baseline, &baseline_session, i));
+            split.canary.insert(send(&to_canary, &canary_session, i));
+        }
+        split
+    })
+}
+
+fn last_release(dir: &Path) -> Value {
+    std::fs::read_dir(dir.join(".nari/deploy/releases"))
+        .unwrap()
+        .map(|e| {
+            serde_json::from_slice::<Value>(&std::fs::read(e.unwrap().path()).unwrap()).unwrap()
+        })
+        .max_by_key(|r| r["finished_ms"].as_i64())
+        .unwrap()
+}
+
+#[test]
+fn docker_canary_releases_promote_only_on_evidence() {
+    if !docker_available() {
+        return;
+    }
+    let policy = "  canary guarded {\n    traffic_percent = 50;\n    window_seconds = 30;\n    min_requests = 20;\n    max_server_error_increase = 1;\n    max_rejection_increase = 5;\n    max_latency_ratio_percent = 1000;\n  }\n\n  recovery backend_process {";
+    let v1 = FIXTURE.replace("  recovery backend_process {", policy);
+    assert_ne!(v1, FIXTURE);
+    let dir = write_project("canary", &v1).dir;
+    let src = dir.join("fieldwork.nr");
+    let name = format!("nari-test-{}", imanari::random_hex(4));
+    let _cleanup = Cleanup(name.clone());
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let ps = port.to_string();
+    let plan_args = ["plan", "--name", name.as_str(), "--port", ps.as_str()];
+    let sha = |v: &Value| {
+        v["plan"]["app"]["source_sha256"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let hash = |v: &Value| v["plan_sha256"].as_str().unwrap().to_string();
+
+    let (exit, v) = nari(&dir, &plan_args, &[]);
+    assert_eq!(exit, Some(0), "{v}");
+    assert_eq!(v["plan"]["strategy"]["kind"], "blue_green");
+    assert!(
+        v["plan"]["strategy"]["reason"]
+            .as_str()
+            .unwrap()
+            .starts_with("first release")
+    );
+    let v1_sha = sha(&v);
+    let (exit, r) = nari(&dir, &["release", &hash(&v)], &[]);
+    assert_eq!(exit, Some(0), "{r}");
+    let on_blue = session_as(&format!("{name}-blue"), port, "setup");
+
+    let v2 = v1.replace(
+        "    field completed {",
+        "    field notes {\n      type = Text;\n      default = \"from v2\";\n    }\n\n    field completed {",
+    );
+    std::fs::write(&src, &v2).unwrap();
+    let (exit, v) = nari(&dir, &plan_args, &[]);
+    assert_eq!(exit, Some(0), "{v}");
+    assert_eq!(v["plan"]["strategy"]["kind"], "canary");
+    assert_eq!(v["plan"]["strategy"]["policy"]["min_requests"], 20);
+    assert_eq!(
+        v["plan"]["resources"][4]["route"],
+        json!({ "from": "blue", "to": "green", "canary_percent": 50 })
+    );
+    let (h2, v2_sha) = (hash(&v), sha(&v));
+
+    let r = nari(&dir, &["release", &h2], &[]);
+    assert_eq!(failure(&r), (Some(3), "E_RELEASE_FAILED"));
+    assert!(
+        r.1.to_string()
+            .contains("ended canary_rejected: insufficient evidence"),
+        "{}",
+        r.1
+    );
+    let record = last_release(&dir);
+    assert_eq!(record["outcome"], "canary_rejected");
+    assert_eq!(record["canary"]["promote"], false);
+    assert_eq!(record["canary"]["canary"]["requests"], 0);
+    assert_eq!(
+        containers(&name),
+        [format!("{name}-blue"), format!("{name}-proxy")],
+        "a canary without evidence is removed"
+    );
+    for i in 0..10 {
+        assert_eq!(source_as(port, &format!("after-{i}")), v1_sha);
+    }
+
+    let load = drive_split(
+        port,
+        format!("{name}-green"),
+        v2_sha.clone(),
+        on_blue,
+        "create_task",
+    );
+    let (exit, r) = nari(&dir, &["release", &h2], &[]);
+    let split = load.join().unwrap();
+    assert_eq!(exit, Some(0), "{r}");
+    assert_eq!(r["release"]["outcome"], "released");
+    assert_eq!(r["release"]["strategy"], "canary");
+    let evidence = &r["release"]["canary"];
+    assert_eq!(evidence["promote"], true, "{evidence}");
+    assert!(evidence["canary"]["requests"].as_u64().unwrap() >= 20);
+    assert!(evidence["baseline"]["requests"].as_u64().unwrap() >= 20);
+    assert_eq!(split.baseline, BTreeSet::from([200]));
+    assert_eq!(split.canary, BTreeSet::from([200]));
+    assert_eq!(
+        containers(&name),
+        [format!("{name}-green"), format!("{name}-proxy")],
+        "the baseline is retired after promotion"
+    );
+    assert_eq!(source_as(port, "after-promotion"), v2_sha);
+
+    let v3 = v2.replace(
+        "    set = {\n      title: @input.title,",
+        "    require never {\n      check = @input.title == \"no such title\";\n      message = \"This version refuses every task.\";\n    }\n\n    set = {\n      title: @input.title,",
+    );
+    assert_ne!(v3, v2);
+    std::fs::write(&src, &v3).unwrap();
+    let (exit, v) = nari(&dir, &plan_args, &[]);
+    assert_eq!(exit, Some(0), "{v}");
+    assert_eq!(v["plan"]["strategy"]["kind"], "canary");
+    let load = drive_split(
+        port,
+        format!("{name}-blue"),
+        sha(&v),
+        split.canary_session,
+        "create_task",
+    );
+    let r = nari(&dir, &["release", &hash(&v)], &[]);
+    let split = load.join().unwrap();
+    assert_eq!(failure(&r), (Some(3), "E_RELEASE_FAILED"));
+    assert!(
+        r.1.to_string()
+            .contains("ended canary_rejected: canary checks failed: rejections"),
+        "{}",
+        r.1
+    );
+    assert_eq!(split.baseline, BTreeSet::from([200]));
+    assert_eq!(split.canary, BTreeSet::from([422]));
+    let record = last_release(&dir);
+    assert_eq!(record["canary"]["canary"]["server_errors"], 0);
+    assert!(record["canary"]["canary"]["rejections"].as_u64().unwrap() >= 20);
+    assert_eq!(
+        containers(&name),
+        [format!("{name}-green"), format!("{name}-proxy")],
+        "the rejected version is removed and the baseline keeps serving"
+    );
+    for i in 0..10 {
+        assert_eq!(source_as(port, &format!("rejected-{i}")), v2_sha);
+    }
+}

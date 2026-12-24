@@ -572,7 +572,7 @@ The generated page uses native browser controls. It shows loading, empty and err
 
 ## Policy blocks
 
-Every app has exactly one of each of these four blocks.
+Every app has exactly one `identity`, `runtime`, `recovery` and `repair` block, and may have one `canary` block.
 
 `identity` chooses how users sign in. `mode = local_dev` is for development on your own machine. `mode = oidc` with an `issuer` and a `client_id` signs users in through an OpenID Connect provider.
 
@@ -587,6 +587,21 @@ Every app has exactly one of each of these four blocks.
 | `request_timeout_ms` | 100 to 30000 | How long one request may run |
 
 `recovery` is the restart budget for a crashed backend. `backoff_ms` needs one entry per allowed restart. [Crash recovery](#crash-recovery) shows it working.
+
+`canary` is optional. With it, a release first sends a share of clients to the new version and only promotes it on evidence:
+
+```
+canary guarded {
+  traffic_percent = 10;
+  window_seconds = 300;
+  min_requests = 100;
+  max_server_error_increase = 1;
+  max_rejection_increase = 5;
+  max_latency_ratio_percent = 300;
+}
+```
+
+For `window_seconds`, `traffic_percent` of clients use the new version. It is promoted only if both versions served at least `min_requests` requests, the new one stayed healthy, its share of 5xx and of 4xx answers is at most that many percentage points above the old one's, and its p95 latency is within the ratio. Otherwise, including when too few requests arrived, everyone goes back to the old version and the new one is removed.
 
 `repair` limits what an automated fix may touch. `editable_actions` lists the actions whose `set` bindings a repair may change. `max_attempts = 0` with an empty list, as in the hello program, switches repair off. `automatic_release` must be `false`: a validated fix is only applied when you run `nari apply-repair`.
 

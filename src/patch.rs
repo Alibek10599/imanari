@@ -166,6 +166,7 @@ pub fn check_scope(
             "runtime",
             "recovery",
             "repair",
+            "canary",
             "targets",
             "entities",
             "screens",

@@ -8,6 +8,11 @@ All notable changes to Imanari are documented here. The format follows [Keep a C
 
 - Licence: from this version on, Imanari is under the [Imanari License](LICENSE), which is the MIT text plus a clause that grants no rights to Anthropic, PBC and its affiliates. It replaces the MIT OR Apache-2.0 dual licence, which still covers versions up to 0.4.0. The new licence is not an OSI-approved open-source licence.
 
+### Added
+
+- Canary releases. An optional `canary NAME { traffic_percent; window_seconds; min_requests; max_server_error_increase; max_rejection_increase; max_latency_ratio_percent; }` block makes `nari release` send that share of clients to the new color for the window and compare both colors' metrics. The new color is promoted only if both served enough requests and every check passes; otherwise the release ends `canary_rejected`, traffic returns to the old color and the release record keeps the evidence. Plans state the strategy and why a canary is skipped (first release, or a baseline without metrics).
+- Every released container now gets a random owner token, so its `/_nari/metrics` can be read from inside the deployment network.
+
 ### Fixed
 
 - `nari repair` deletes the sandbox build directory of each attempt and apply when it finishes. Each one used to stay under `.nari/repair` and take several GB.

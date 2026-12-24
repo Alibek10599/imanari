@@ -816,3 +816,84 @@ fn rule_changes_are_behavior_diffs_and_outside_repair_scope() {
         ["fieldwork/action/complete_task"]
     );
 }
+
+fn with_canary(body: &str) -> String {
+    mutate(
+        "  recovery backend_process {",
+        &format!("  canary guarded {{ {body} }}\n\n  recovery backend_process {{"),
+    )
+}
+
+const CANARY: &str = "traffic_percent = 10; window_seconds = 300; min_requests = 100; max_server_error_increase = 1; max_rejection_increase = 5; max_latency_ratio_percent = 200;";
+
+#[test]
+fn canary_policy_is_bounded_reviewed_and_outside_repair_scope() {
+    let (plain, _) = compile(FIXTURE, FILE).unwrap();
+    let (base, _) = compile(&with_canary(CANARY), FILE).unwrap();
+    let policy = base.app.canary.as_ref().unwrap();
+    assert_eq!((policy.traffic_percent, policy.window_seconds), (10, 300));
+    assert!(
+        base.graph
+            .edges
+            .iter()
+            .any(|e| e.from == "fieldwork/canary/guarded" && e.role == "gates")
+    );
+    assert_ne!(
+        imanari::pipeline::policy_hash(&plain),
+        imanari::pipeline::policy_hash(&base)
+    );
+    let formatted = format_source(&with_canary(CANARY), FILE).unwrap();
+    assert_eq!(format_source(&formatted, FILE).unwrap(), formatted);
+    assert!(formatted.contains("  canary guarded {\n    traffic_percent = 10;\n"));
+
+    for (bad, code) in [
+        (
+            CANARY.replace("traffic_percent = 10", "traffic_percent = 51"),
+            "E_RANGE",
+        ),
+        (
+            CANARY.replace("window_seconds = 300", "window_seconds = 4"),
+            "E_RANGE",
+        ),
+        (
+            CANARY.replace("min_requests = 100", "min_requests = 0"),
+            "E_RANGE",
+        ),
+        (
+            CANARY.replace(
+                "max_latency_ratio_percent = 200",
+                "max_latency_ratio_percent = 99",
+            ),
+            "E_RANGE",
+        ),
+        (
+            CANARY.replace("min_requests = 100;", ""),
+            "E_MISSING_PROPERTY",
+        ),
+        (format!("{CANARY} promote = always;"), "E_UNKNOWN_PROPERTY"),
+    ] {
+        expect(&with_canary(&bad), code, None);
+    }
+    let twice = with_canary(CANARY).replace(
+        "  recovery backend_process {",
+        &format!("  canary second {{ {CANARY} }}\n\n  recovery backend_process {{"),
+    );
+    expect(&twice, "E_DUPLICATE", None);
+
+    let d = imanari::diff::diff(&plain, &base);
+    let added = d["changes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["node"] == "fieldwork/canary/guarded")
+        .expect("the policy is listed");
+    assert_eq!(added["category"], "release authority");
+
+    let loosened = CANARY.replace("min_requests = 100", "min_requests = 1");
+    let (weak, _) = compile(&with_canary(&loosened), FILE).unwrap();
+    let allowed = vec!["complete_task".to_string()];
+    let err = imanari::patch::check_scope(&base, &weak, &allowed).unwrap_err();
+    assert_eq!(err.code, "PATCH_SCOPE_VIOLATION");
+    let err = imanari::patch::check_scope(&base, &plain, &allowed).unwrap_err();
+    assert_eq!(err.code, "PATCH_SCOPE_VIOLATION");
+}
