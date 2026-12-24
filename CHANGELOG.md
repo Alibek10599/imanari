@@ -4,6 +4,8 @@ All notable changes to Imanari are documented here. The format follows [Keep a C
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-24
+
 ### Added
 
 - Mobile targets. `targets = [web, ios, android]` makes `nari build` also write a Swift package with SwiftUI views and a Gradle library module with Compose views. Each has a record type per entity, a function per action and a view per screen. They are libraries: the app project, signing and store packaging stay yours (D29).
@@ -93,7 +95,8 @@ All notable changes to Imanari are documented here. The format follows [Keep a C
 - Prebuilt `frame` binaries for macOS (Apple silicon) and Linux (x86_64 and arm64). The CLI bundles `frame-runtime`, so generated apps do not need a source checkout.
 - CLI commands: `init`, `fmt`, `check`, `build`, `dev`, `test`, `context`, `diff`, `status`, `incidents`, `repair`, `apply-repair` and `bench`. `plan` and `release` fail as unsupported.
 
-[Unreleased]: https://github.com/Alibek10599/imanari/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/Alibek10599/imanari/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/Alibek10599/imanari/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/Alibek10599/imanari/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/Alibek10599/imanari/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/Alibek10599/imanari/compare/v0.2.0...v0.3.0
