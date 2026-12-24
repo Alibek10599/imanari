@@ -124,6 +124,7 @@ public final class NariList<Item: Identifiable & Decodable & Sendable>: Observab
     }
 }
 
+@MainActor
 public struct NariNotices<Item: Identifiable & Decodable & Sendable>: View {
     @ObservedObject var app: NariApp
     @ObservedObject var list: NariList<Item>
@@ -159,6 +160,7 @@ public struct NariNotices<Item: Identifiable & Decodable & Sendable>: View {
     }
 }
 
+@MainActor
 public struct NariSignIn: View {
     @ObservedObject var app: NariApp
     @State private var bootstrap = ""
@@ -220,6 +222,7 @@ public struct NariSignIn: View {
     }
 }
 
+@MainActor
 public struct NariRoot<Content: View>: View {
     @ObservedObject var app: NariApp
     private let content: () -> Content

@@ -323,7 +323,7 @@ fn swift_screen(app: &App, n: &Names, sc: &Screen) -> String {
     let ent = app.action_entity(query);
     let view = format!("{}Screen", pascal(&sc.name));
     let mut o = format!(
-        "public struct {view}: View {{\n    @ObservedObject private var app: NariApp\n    @StateObject private var list: NariList<{}Record>\n    private let api: {}Api\n",
+        "@MainActor\npublic struct {view}: View {{\n    @ObservedObject private var app: NariApp\n    @StateObject private var list: NariList<{}Record>\n    private let api: {}Api\n",
         ent.name, n.app
     );
     for (fi, f) in sc.forms.iter().enumerate() {
@@ -449,7 +449,7 @@ fn swift_screens(app: &App, n: &Names) -> String {
         o.push('\n');
     }
     o.push_str(&format!(
-        "public struct {0}App: View {{\n    @StateObject private var app: NariApp\n    private let api: {0}Api\n\n    public init(api: {0}Api) {{\n        self.api = api\n        _app = StateObject(wrappedValue: NariApp(client: api.client))\n    }}\n\n    public var body: some View {{\n        NariRoot(app: app) {{\n",
+        "@MainActor\npublic struct {0}App: View {{\n    @StateObject private var app: NariApp\n    private let api: {0}Api\n\n    public init(api: {0}Api) {{\n        self.api = api\n        _app = StateObject(wrappedValue: NariApp(client: api.client))\n    }}\n\n    public var body: some View {{\n        NariRoot(app: app) {{\n",
         n.app
     ));
     let stack = |sc: &Screen| {

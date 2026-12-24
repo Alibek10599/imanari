@@ -1157,7 +1157,7 @@ fn mobile_clients_are_versioned_explicit_about_offline_and_outside_repair_scope(
     assert!(kotlin.contains("const val CONTRACT_VERSION = 2"));
     assert!(
         files["ios/Sources/FieldworkClient/Screens.swift"]
-            .contains("public struct TasksScreen: View {")
+            .contains("@MainActor\npublic struct TasksScreen: View {")
     );
     assert!(
         files["android/src/main/kotlin/nari/fieldwork/Screens.kt"]
