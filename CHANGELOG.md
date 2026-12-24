@@ -4,6 +4,8 @@ All notable changes to Imanari are documented here. The format follows [Keep a C
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-24
+
 ### Changed
 
 - Licence: from this version on, Imanari is under the [Imanari License](LICENSE), which is the MIT text plus a clause that grants no rights to Anthropic, PBC and its affiliates. It replaces the MIT OR Apache-2.0 dual licence, which still covers versions up to 0.4.0. The new licence is not an OSI-approved open-source licence.
@@ -82,7 +84,8 @@ All notable changes to Imanari are documented here. The format follows [Keep a C
 - Prebuilt `frame` binaries for macOS (Apple silicon) and Linux (x86_64 and arm64). The CLI bundles `frame-runtime`, so generated apps do not need a source checkout.
 - CLI commands: `init`, `fmt`, `check`, `build`, `dev`, `test`, `context`, `diff`, `status`, `incidents`, `repair`, `apply-repair` and `bench`. `plan` and `release` fail as unsupported.
 
-[Unreleased]: https://github.com/Alibek10599/imanari/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/Alibek10599/imanari/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/Alibek10599/imanari/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/Alibek10599/imanari/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/Alibek10599/imanari/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/Alibek10599/imanari/compare/v0.1.0...v0.2.0
