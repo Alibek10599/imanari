@@ -251,9 +251,9 @@ fn rejects_invalid_programs_with_useful_spans() {
             Some("revision"),
         ),
         (
-            mutate("targets = [web];", "targets = [web, ios];"),
+            mutate("targets = [web];", "targets = [web, desktop];"),
             "E_UNSUPPORTED_TARGET",
-            Some("ios"),
+            Some("desktop"),
         ),
         (
             mutate("default = false;", "default = 1;"),
@@ -993,4 +993,183 @@ fn remedies_are_declared_bounded_and_outside_repair_scope() {
     let allowed = vec!["complete_task".to_string()];
     let err = imanari::patch::check_scope(&base, &wide, &allowed).unwrap_err();
     assert_eq!(err.code, "PATCH_SCOPE_VIOLATION");
+}
+
+fn with_mobile(targets: &str, block: &str) -> String {
+    mutate("targets = [web];", &format!("targets = [{targets}];")).replacen(
+        "  recovery backend_process {",
+        &format!("{block}\n\n  recovery backend_process {{"),
+        1,
+    )
+}
+
+const OFFLINE: &str =
+    "offline complete_task { max_queued = 20; max_age_seconds = 3600; on_conflict = discard; }";
+
+fn mobile(body: &str) -> String {
+    format!("  mobile clients {{ contract_version = 2; min_client_version = 1; {body} }}")
+}
+
+#[test]
+fn mobile_clients_are_versioned_explicit_about_offline_and_outside_repair_scope() {
+    let (plain, _) = compile(FIXTURE, FILE).unwrap();
+    let src = with_mobile("android, web, ios", &mobile(OFFLINE));
+    let (base, _) = compile(&src, FILE).unwrap();
+    assert_eq!(base.app.targets, ["web", "ios", "android"]);
+    let policy = base.app.mobile.as_ref().unwrap();
+    assert_eq!((policy.contract_version, policy.min_client_version), (2, 1));
+    assert_eq!(policy.offline[0].action, "complete_task");
+    let edge = |from: &str, role: &str| {
+        base.graph
+            .edges
+            .iter()
+            .any(|e| e.from == from && e.role == role)
+    };
+    assert!(edge("fieldwork/mobile/clients", "versions"));
+    assert!(edge(
+        "fieldwork/mobile/clients/offline/complete_task",
+        "queues"
+    ));
+    assert_ne!(
+        imanari::pipeline::policy_hash(&plain),
+        imanari::pipeline::policy_hash(&base)
+    );
+    let formatted = format_source(&src, FILE).unwrap();
+    assert_eq!(format_source(&formatted, FILE).unwrap(), formatted);
+    assert!(formatted.contains("    offline complete_task {\n      max_queued = 20;\n"));
+
+    let contract = imanari::contract::of(&base.app);
+    assert_eq!(contract["version"], 2);
+    assert_eq!(contract["actions"]["create_task"]["idempotency_key"], true);
+    assert_eq!(contract["actions"]["list_tasks"]["returns"], "page");
+    assert_eq!(
+        contract["entities"]["Task"]["fields"]["title"]["name"],
+        "Text"
+    );
+
+    let cases = [
+        (with_mobile("web, ios", ""), "E_MISSING_BLOCK"),
+        (with_mobile("web", &mobile("")), "E_VALUE"),
+        (with_mobile("ios", &mobile("")), "E_VALUE"),
+        (with_mobile("web, ios, ios", &mobile("")), "E_DUPLICATE"),
+        (with_mobile("web, watch", &mobile("")), "E_VALUE"),
+        (
+            with_mobile(
+                "web, ios",
+                "  mobile clients { contract_version = 1; min_client_version = 2; }",
+            ),
+            "E_RANGE",
+        ),
+        (
+            with_mobile(
+                "web, ios",
+                "  mobile clients { contract_version = 0; min_client_version = 0; }",
+            ),
+            "E_RANGE",
+        ),
+        (
+            with_mobile(
+                "web, ios",
+                &mobile(&OFFLINE.replace("complete_task", "nope")),
+            ),
+            "E_UNRESOLVED",
+        ),
+        (
+            with_mobile(
+                "web, ios",
+                &mobile(&OFFLINE.replace("complete_task", "list_tasks")),
+            ),
+            "E_KIND",
+        ),
+        (
+            with_mobile("web, ios", &mobile(&format!("{OFFLINE} {OFFLINE}"))),
+            "E_DUPLICATE",
+        ),
+        (
+            with_mobile("web, ios", &mobile(&OFFLINE.replace("discard", "merge"))),
+            "E_UNSUPPORTED_FEATURE",
+        ),
+        (
+            with_mobile(
+                "web, ios",
+                &mobile(&OFFLINE.replace("max_queued = 20", "max_queued = 0")),
+            ),
+            "E_RANGE",
+        ),
+        (
+            with_mobile(
+                "web, ios",
+                &mobile(&OFFLINE.replace("on_conflict = discard;", "")),
+            ),
+            "E_MISSING_PROPERTY",
+        ),
+        (
+            with_mobile(
+                "web, ios",
+                &format!(
+                    "{}\n  mobile again {{ contract_version = 1; min_client_version = 1; }}",
+                    mobile("")
+                ),
+            ),
+            "E_DUPLICATE",
+        ),
+    ];
+    for (bad, code) in cases {
+        expect(&bad, code, None);
+    }
+
+    let d = imanari::diff::diff(&plain, &base);
+    let added = d["changes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["node"] == "fieldwork/mobile/clients")
+        .expect("the policy is listed");
+    assert_eq!(added["category"], "client compatibility");
+
+    let (loosened, _) = compile(
+        &with_mobile(
+            "web, ios, android",
+            &mobile(&OFFLINE.replace("max_queued = 20", "max_queued = 900")),
+        ),
+        FILE,
+    )
+    .unwrap();
+    let allowed = vec!["complete_task".to_string()];
+    let err = imanari::patch::check_scope(&base, &loosened, &allowed).unwrap_err();
+    assert_eq!(err.code, "PATCH_SCOPE_VIOLATION");
+
+    let files = imanari::mobile::files(&base.app, &base.source_sha256);
+    let swift = &files["ios/Sources/FieldworkClient/Api.swift"];
+    assert!(
+        swift.contains("public struct TaskRecord: Codable, Identifiable, Equatable, Sendable {")
+    );
+    assert!(swift.contains("public func createTask(title: String) async throws -> TaskRecord {"));
+    assert!(swift.contains(
+        "public func completeTask(id: String, revision: Int) async throws -> Sent<TaskRecord> {"
+    ));
+    assert!(swift.contains("\"complete_task\": OfflinePolicy(maxQueued: 20, maxAgeSeconds: 3600)"));
+    let kotlin = &files["android/src/main/kotlin/nari/fieldwork/Api.kt"];
+    assert!(kotlin.contains("suspend fun createTask(title: String): TaskRecord ="));
+    assert!(
+        kotlin.contains("suspend fun completeTask(id: String, revision: Long): Sent<TaskRecord> =")
+    );
+    assert!(kotlin.contains("const val CONTRACT_VERSION = 2"));
+    assert!(
+        files["ios/Sources/FieldworkClient/Screens.swift"]
+            .contains("public struct TasksScreen: View {")
+    );
+    assert!(
+        files["android/src/main/kotlin/nari/fieldwork/Screens.kt"]
+            .contains("fun TasksScreen(app: NariApp, api: FieldworkApi) {")
+    );
+    assert_eq!(
+        files["mobile/contract.json"],
+        imanari::ir::canonical(&contract) + "\n"
+    );
+    assert!(imanari::mobile::files(&plain.app, &plain.source_sha256).is_empty());
+    let (ios_only, _) = compile(&with_mobile("web, ios", &mobile("")), FILE).unwrap();
+    let ios_files = imanari::mobile::files(&ios_only.app, &ios_only.source_sha256);
+    assert!(ios_files.keys().all(|k| !k.starts_with("android/")));
+    assert!(ios_files["ios/Sources/FieldworkClient/Api.swift"].contains("offline: [:]"));
 }

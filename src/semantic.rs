@@ -14,6 +14,8 @@ const UNSUPPORTED_BLOCKS: &[&str] = &[
     "test",
     "secret",
 ];
+pub const TARGETS: &[&str] = &["web", "ios", "android"];
+
 pub const FAILURE_CLASSES: &[&str] = &["exit", "readiness_timeout", "signal"];
 
 fn issuer_problem(v: &str) -> Option<&'static str> {
@@ -382,6 +384,7 @@ impl<'a> Checker<'a> {
                 "repair",
                 "canary",
                 "remedy",
+                "mobile",
             ],
             true,
         );
@@ -488,6 +491,40 @@ impl<'a> Checker<'a> {
             .filter_map(|b| self.remedy(b, &adapters, &adapter_blocks))
             .collect();
         remedies.sort_by(|a, b| a.name.cmp(&b.name));
+        let wants_mobile = targets
+            .as_ref()
+            .is_some_and(|t| t.iter().any(|t| t != "web"));
+        let policies: Vec<&Block> = top.blocks("mobile").collect();
+        let mobile = match (policies.first(), wants_mobile) {
+            (Some(b), true) => Some(self.mobile(b, &actions)?),
+            (Some(b), false) => {
+                self.err(
+                    "E_VALUE",
+                    "a mobile block needs ios or android in targets",
+                    b.span,
+                    &app_id,
+                );
+                None
+            }
+            (None, true) => {
+                self.err(
+                    "E_MISSING_BLOCK",
+                    "targets include a mobile client, so exactly one mobile block is required",
+                    doc.app.span,
+                    &app_id,
+                );
+                return None;
+            }
+            (None, false) => None,
+        };
+        if let Some(extra) = policies.get(1) {
+            self.err(
+                "E_DUPLICATE",
+                "at most one mobile block is allowed",
+                extra.span,
+                &app_id,
+            );
+        }
         let canaries: Vec<&Block> = top.blocks("canary").collect();
         if let Some(extra) = canaries.get(1) {
             self.err(
@@ -517,6 +554,7 @@ impl<'a> Checker<'a> {
             repair: repair?,
             canary,
             remedies,
+            mobile,
         })
     }
 
@@ -529,19 +567,24 @@ impl<'a> Checker<'a> {
         let mut out = Vec::new();
         for item in items {
             match &item.kind {
-                ValueKind::Symbol(t) if t == "web" => {
+                ValueKind::Symbol(t) if TARGETS.contains(&t.as_str()) => {
                     if out.contains(t) {
-                        self.err("E_DUPLICATE", "duplicate target 'web'", item.span, &top.id);
+                        self.err(
+                            "E_DUPLICATE",
+                            format!("duplicate target '{t}'"),
+                            item.span,
+                            &top.id,
+                        );
+                    } else {
+                        out.push(t.clone());
                     }
-                    out.push(t.clone());
                 }
-                ValueKind::Symbol(t)
-                    if ["ios", "android", "mobile", "desktop", "cloud"].contains(&t.as_str()) =>
-                {
+                ValueKind::Symbol(t) if ["mobile", "desktop", "cloud"].contains(&t.as_str()) => {
                     self.err(
                         "E_UNSUPPORTED_TARGET",
                         format!(
-                            "target '{t}' is not supported in Imanari 0.1; only web is available"
+                            "target '{t}' is not supported; the targets are {}",
+                            TARGETS.join(", ")
                         ),
                         item.span,
                         &top.id,
@@ -549,17 +592,23 @@ impl<'a> Checker<'a> {
                 }
                 ValueKind::Symbol(t) => self.err(
                     "E_VALUE",
-                    format!("unknown target '{t}' (expected web)"),
+                    format!("unknown target '{t}' (expected {})", TARGETS.join(", ")),
                     item.span,
                     &top.id,
                 ),
                 _ => self.type_err(top, item, "a target symbol"),
             }
         }
-        if out.is_empty() {
-            self.err("E_VALUE", "targets must be exactly [web]", v.span, &top.id);
+        if !out.iter().any(|t| t == "web") {
+            self.err(
+                "E_VALUE",
+                "targets must include web; the backend always serves the browser client",
+                v.span,
+                &top.id,
+            );
             return None;
         }
+        out.sort_by_key(|t| TARGETS.iter().position(|known| known == t));
         Some(out)
     }
 
@@ -2708,6 +2757,98 @@ impl<'a> Checker<'a> {
         })
     }
 
+    fn mobile(&mut self, b: &'a Block, actions: &[Action]) -> Option<Mobile> {
+        let id = self.id(&["mobile", &b.name.name]);
+        let s = self.scope(
+            id.clone(),
+            b.span,
+            &b.entries,
+            &["contract_version", "min_client_version"],
+            &["offline"],
+            false,
+        );
+        let mut offline: Vec<Offline> = Vec::new();
+        let mut ok = true;
+        for o in s.blocks("offline") {
+            let name = &o.name.name;
+            let oid = self.id(&["mobile", &b.name.name, "offline", name]);
+            let os = self.scope(
+                oid.clone(),
+                o.span,
+                &o.entries,
+                &["max_queued", "max_age_seconds", "on_conflict"],
+                &[],
+                false,
+            );
+            match actions.iter().find(|a| &a.name == name) {
+                None => {
+                    self.err(
+                        "E_UNRESOLVED",
+                        format!("unknown action '{name}'"),
+                        o.name.span,
+                        &oid,
+                    );
+                    ok = false;
+                }
+                Some(a) if a.kind == ActionKind::List => {
+                    self.err(
+                        "E_KIND",
+                        format!(
+                            "'{name}' is a list action; only actions that change data can wait in an offline queue"
+                        ),
+                        o.name.span,
+                        &oid,
+                    );
+                    ok = false;
+                }
+                Some(_) if offline.iter().any(|x| &x.action == name) => {
+                    self.err(
+                        "E_DUPLICATE",
+                        format!("action '{name}' already has an offline policy"),
+                        o.name.span,
+                        &oid,
+                    );
+                    ok = false;
+                }
+                Some(_) => {}
+            }
+            let max_queued = self.int(&os, "max_queued", 1, 1000);
+            let max_age = self.int(&os, "max_age_seconds", 60, 2_592_000);
+            let conflict = self.one_of(&os, "on_conflict", &["discard"], &["overwrite", "merge"]);
+            match (max_queued, max_age, conflict) {
+                (Some(max_queued), Some(max_age), Some(conflict)) => offline.push(Offline {
+                    id: oid,
+                    action: name.clone(),
+                    max_queued: max_queued as u32,
+                    max_age_seconds: max_age as u32,
+                    on_conflict: conflict.to_string(),
+                }),
+                _ => ok = false,
+            }
+        }
+        offline.sort_by(|a, b| a.action.cmp(&b.action));
+        let version = self.int(&s, "contract_version", 1, 100_000);
+        let oldest = self.int(&s, "min_client_version", 1, 100_000);
+        if let (Some(version), Some(oldest)) = (version, oldest)
+            && oldest > version
+        {
+            self.err(
+                "E_RANGE",
+                format!("min_client_version = {oldest} is above contract_version = {version}"),
+                b.span,
+                &id,
+            );
+            return None;
+        }
+        Some(Mobile {
+            id,
+            name: b.name.name.clone(),
+            contract_version: version? as u32,
+            min_client_version: oldest? as u32,
+            offline: ok.then_some(offline)?,
+        })
+    }
+
     fn canary(&mut self, b: &'a Block) -> Option<Canary> {
         let id = self.id(&["canary", &b.name.name]);
         let s = self.scope(
@@ -3158,6 +3299,17 @@ pub fn build_graph(app: &App) -> Graph {
     edge(&app.recovery.id, "recovers", &backend);
     if let Some(c) = &app.canary {
         edge(&c.id, "gates", &backend);
+    }
+    if let Some(m) = &app.mobile {
+        node(&m.id, "mobile");
+        edge(&m.id, "versions", &backend);
+        for o in &m.offline {
+            node(&o.id, "offline");
+            edge(&m.id, "contains", &o.id);
+            if let Some(a) = app.action(&o.action) {
+                edge(&o.id, "queues", &a.id);
+            }
+        }
     }
     for r in &app.remedies {
         node(&r.id, "remedy");

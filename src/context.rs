@@ -57,6 +57,9 @@ fn node_ir(c: &Compiled, id: &str) -> Option<Json> {
     if let Some(canary) = app.canary.as_ref().filter(|c| c.id == id) {
         return Some(ir::to_json(canary));
     }
+    if let Some(mobile) = app.mobile.as_ref().filter(|m| m.id == id) {
+        return Some(ir::to_json(mobile));
+    }
     for (single, value) in [
         (&app.identity.id, ir::to_json(&app.identity)),
         (&app.runtime.id, ir::to_json(&app.runtime)),
@@ -417,7 +420,7 @@ pub fn extract(
                 && !included.iter().any(|i| n.id.starts_with(&format!("{i}/")))
                 && !n.id.starts_with(&format!("{target}/"))
         })
-        .filter(|n| matches!(n.kind.as_str(), "action" | "entity" | "screen" | "identity" | "recovery" | "repair" | "runtime" | "canary" | "remedy"))
+        .filter(|n| matches!(n.kind.as_str(), "action" | "entity" | "screen" | "identity" | "recovery" | "repair" | "runtime" | "canary" | "remedy" | "mobile" | "offline"))
         .map(|n| json!({ "id": n.id, "kind": n.kind, "reason": "not a direct dependency, consumer, or applicable policy", "expand": format!("nari context {}", n.id) }))
         .collect();
     omitted.extend(omitted_optional);

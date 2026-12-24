@@ -239,3 +239,75 @@ Roadmap item 4 ends with narrowly scoped automatic repair releases. Until now a 
 "Release" means the project source now holds the fix. It does not deploy: a deployment is still a reviewed `nari plan` and a `nari release`, which a `canary` policy (D26) gates on evidence. Turning the flag on is a repair-authority change in `nari diff`, and a repair patch cannot change it. Isolation is still required, so off macOS nothing is released.
 
 Acceptance impact: none for 0.1; `automatic_release = false` behaves as before. `tests/repair.rs` releases the seeded fix automatically, then brings the bug back and checks that the second candidate is validated but not applied until an operator applies it.
+
+## D29 Mobile clients are generated libraries over the same actions, and the app shell stays yours
+
+Roadmap item 2 asks for generated SwiftUI and Kotlin Compose views, shared API contracts, and native extension boundaries. `targets` now accepts `ios` and `android` beside `web`. `web` stays required, because the backend always serves the browser client.
+
+For each mobile target `nari build` writes a library, not an app:
+
+- `ios/` is a Swift package named `<App>Client`.
+- `android/` is a Gradle library module in the package `nari.<app>`.
+- `mobile/contract.json` is the contract both were generated from (D30).
+
+Each library has two files the compiler ships unchanged (the client and the view helpers) and two generated ones: a typed API with one record type per entity and one function per action, and one view per `screen`. The views are the browser client's forms, lists and buttons in native controls. Rules, ownership and revisions are still decided by the backend only.
+
+The boundary to native code is deliberately narrow:
+
+- **The app shell is the developer's.** Bundle identifiers, signing, icons, navigation around the generated screens and store distribution are not generated. This follows the spec: native binaries follow platform distribution rules, and a repair cannot replace code on an installed device.
+- **One interface for storage.** Generated code reaches the platform through networking, the UI toolkit and `NariStore`, a two-method key-value interface. The session and the offline queue go through it. A file store is the default; an app that wants the Keychain or the Keystore supplies its own.
+- **Extensions stay on the backend.** A device is not trusted to evaluate business rules, so no extension code (D23) ships in a client.
+
+The libraries depend only on the platform SDKs, Jetpack Compose, kotlinx-coroutines and the JSON classes Android already has.
+
+What is verified: CI builds the Swift package on macOS, builds it for iOS with `xcodebuild`, builds the Compose module on Linux, and runs one scenario with each client against a real backend. Nothing is run on a device or a simulator, and there are no UI tests.
+
+Acceptance impact: none for 0.1; a program with `targets = [web]` generates what it did before.
+
+## D30 Client compatibility: frozen contract versions and a checked range of supported clients
+
+An installed mobile client cannot be updated together with the backend, so the spec requires that backend changes account for older clients.
+
+The contract is what a client depends on: every entity's fields and types, every action's kind, entity, inputs and return shape, and the identity mode. The `mobile` block states two numbers: `contract_version`, the version this source describes, and `min_client_version`, the oldest version the backend still serves.
+
+`nari contract freeze` writes the contract to `contracts/<contract_version>.json`, to be committed with the source. Every command that loads the project then checks:
+
+- The current API must equal the frozen file for its version (`E_CONTRACT_CHANGED`). A frozen file is never rewritten. An unfrozen version is a warning, and `nari plan` refuses it (`E_CONTRACT_UNFROZEN`), so nothing is deployed that clients could not have been built against.
+- For every version from `min_client_version` up to the current one, the frozen file must exist (`E_CONTRACT_MISSING`) and the current API must still serve a client built against it (`E_CLIENT_INCOMPATIBLE`). Breaking changes are: a removed action; a changed kind, entity or return shape; a removed input; a new input, because all inputs are required; an input that accepts less than before; a removed field; a changed field type; and a changed identity mode. New actions, new fields and wider text bounds are compatible.
+
+The only ways out of `E_CLIENT_INCOMPATIBLE` are to keep the API compatible or to raise `min_client_version`, which is a visible decision to stop serving those clients.
+
+At run time a client sends `X-Nari-Contract`. A version below `min_client_version` gets `426 CLIENT_TOO_OLD`, and the generated views show an update screen. A version above the backend's own gets `400 CLIENT_TOO_NEW`, which happens while a release is still switching and is retried. A request without the header is served as before; the browser client ships with the backend and needs no version.
+
+The check covers shapes, not behaviour. A stricter `require` rule can still reject what an older client sends; `nari diff` reports that, the contract check does not. The `mobile` block is part of the policy hash and cannot be changed by a repair patch.
+
+Acceptance impact: none for 0.1. `tests/mobile.rs` walks a project through freeze, an incompatible change, a compatible one and a missing file, and checks each status code against a running backend.
+
+## D31 Offline writes are opt-in per action, queued with their idempotency key, and dropped on conflict
+
+The spec forbids calling an operation offline-safe without explicit queue, idempotency, conflict and retention semantics. So nothing is queued by default: without a connection an action fails and the view says so.
+
+An `offline ACTION { max_queued; max_age_seconds; on_conflict = discard; }` block inside `mobile` opts one data-changing action in. All four semantics are then fixed:
+
+- **Queue.** When the request cannot reach the backend, the call is stored on the device and replayed in order when a connection returns. At most `max_queued` calls of that action wait; beyond that the action is refused at once.
+- **Idempotency.** The call is stored with the idempotency key of its first attempt, so a replay of a request that did arrive returns the stored result instead of writing twice.
+- **Conflict.** A replay the backend rejects is dropped and the user is told. That covers a revision conflict and any other definite refusal, such as a failed rule. `discard` is the only value; `merge` and `overwrite` are rejected as unsupported, because the language has no way to state a merge.
+- **Retention.** A call older than `max_age_seconds` is dropped unsent. A call queued by one user is never sent under another user's sign-in.
+
+The queue is held, not dropped, when the backend is unreachable, answers 5xx or 429, wants a sign-in, or wants a newer client. Reads are never served from a cache.
+
+Acceptance impact: none for 0.1. The client scenario in `tests/mobile/` queues an update and an insert without a server, replays them, and checks that a stale update is dropped.
+
+## D32 Mobile sign-in: a one-time code bound to the app that started it
+
+The backend's sessions are cookies set by the OpenID Connect callback (D20). A native app cannot read the cookie of the browser that showed the sign-in page, and should not embed that page in its own web view.
+
+For an app with a `mobile` block, `/_nari/login?client_challenge=<hex>` starts the usual sign-in and remembers the challenge, which is the SHA-256 of a random verifier that stays in the app. After a successful callback the backend does not give the browser a session. It stores a one-time code for 60 seconds and redirects to `nari-<app>://signin?code=…`. The app posts the code and its verifier to `/_nari/mobile/session` and receives the session.
+
+- A custom URL scheme can be claimed by another app on the device. That app would get the code but not the verifier, so it gets no session.
+- A code works once. A wrong verifier spends it.
+- Codes are stored in the database, hashed, so the exchange may reach another instance than the callback did.
+
+The generated views open the system browser for this. A `local_dev` app signs in with the bootstrap token `nari dev` prints instead. Mobile sessions are the same sessions as in the browser, with the same eight-hour lifetime and CSRF token.
+
+Acceptance impact: none for 0.1. `tests/oidc.rs` runs the flow against the test identity provider, including a stolen code, a reused code and an app without mobile clients.

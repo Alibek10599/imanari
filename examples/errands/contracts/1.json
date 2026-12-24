@@ -1,0 +1,77 @@
+{
+  "actions": {
+    "add_errand": {
+      "entity": "Errand",
+      "idempotency_key": true,
+      "inputs": {
+        "priority": {
+          "name": "Int"
+        },
+        "title": {
+          "max_length": 80,
+          "min_length": 1,
+          "name": "Text"
+        },
+        "urgent": {
+          "name": "Bool"
+        }
+      },
+      "kind": "insert",
+      "returns": "record"
+    },
+    "finish": {
+      "entity": "Errand",
+      "idempotency_key": true,
+      "inputs": {
+        "id": {
+          "name": "UUID"
+        },
+        "revision": {
+          "name": "Int"
+        }
+      },
+      "kind": "update",
+      "returns": "record"
+    },
+    "list_errands": {
+      "entity": "Errand",
+      "idempotency_key": false,
+      "inputs": {},
+      "kind": "list",
+      "returns": "page"
+    }
+  },
+  "app": "errands",
+  "entities": {
+    "Errand": {
+      "fields": {
+        "done": {
+          "name": "Bool"
+        },
+        "id": {
+          "name": "UUID"
+        },
+        "owner": {
+          "name": "UUID"
+        },
+        "priority": {
+          "name": "Int"
+        },
+        "revision": {
+          "name": "Int"
+        },
+        "title": {
+          "max_length": 80,
+          "min_length": 1,
+          "name": "Text"
+        },
+        "urgent": {
+          "name": "Bool"
+        }
+      }
+    }
+  },
+  "identity": "local_dev",
+  "schema": "nari-contract/0.1",
+  "version": 1
+}

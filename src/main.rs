@@ -118,6 +118,19 @@ enum Command {
     },
     #[command(about = "Apply a reviewed deployment plan, identified by its hash")]
     Release { plan: String },
+    #[command(about = "Work with the API contract that mobile clients are built against")]
+    Contract {
+        #[command(subcommand)]
+        command: ContractCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum ContractCommand {
+    #[command(about = "Write contracts/<contract_version>.json for the current API")]
+    Freeze,
+    #[command(about = "Print the current API contract")]
+    Show,
 }
 
 struct Failure {
@@ -208,6 +221,8 @@ fn load(p: &Project) -> Result<(String, ir::Compiled, Vec<Diagnostic>), Failure>
     let src = p.read().map_err(|e| Failure::new(3, "E_IO", e))?;
     let (mut compiled, warnings) = imanari::compile(&src, &p.file_name).map_err(Failure::diags)?;
     imanari::extensions::attach(&p.dir, &mut compiled).map_err(Failure::diags)?;
+    let mut warnings = warnings;
+    warnings.extend(imanari::contract::check(&p.dir, &compiled).map_err(Failure::diags)?);
     Ok((src, compiled, warnings))
 }
 
@@ -265,6 +280,7 @@ fn run(cli: Cli, json: bool) -> CmdResult {
             },
         ),
         Command::Release { plan } => release(&project(cli.project)?, &plan),
+        Command::Contract { command } => contract(&project(cli.project)?, command),
     }
 }
 
@@ -527,6 +543,13 @@ fn deploy_failure((exit, code, message): imanari::deploy::Fail) -> Failure {
 
 fn plan(p: &Project, o: &imanari::deploy::PlanOptions) -> CmdResult {
     let (_, c, _) = load(p)?;
+    if !imanari::contract::is_frozen(&p.dir, &c) {
+        return Err(Failure::new(
+            4,
+            "E_CONTRACT_UNFROZEN",
+            "this app has mobile clients and its current contract is not frozen; run `nari contract freeze` and commit the file before planning a release".to_string(),
+        ));
+    }
     let r = imanari::deploy::plan(p, &c, o).map_err(deploy_failure)?;
     let plan = &r["plan"];
     let mut human = format!(
@@ -608,6 +631,35 @@ fn plan(p: &Project, o: &imanari::deploy::PlanOptions) -> CmdResult {
         human,
         json!({ "ok": true, "plan_sha256": r["plan_sha256"], "plan": r["plan"] }),
     )
+}
+
+fn contract(p: &Project, command: ContractCommand) -> CmdResult {
+    let (_, c, _) = load(p)?;
+    match command {
+        ContractCommand::Show => {
+            let current = imanari::contract::of(&c.app);
+            out(
+                ir::canonical(&current),
+                json!({ "ok": true, "contract": current }),
+            )
+        }
+        ContractCommand::Freeze => {
+            let (version, file, written) =
+                imanari::contract::freeze(&p.dir, &c).map_err(split_error)?;
+            out(
+                format!(
+                    "contract {version} {} {}; commit it with the source",
+                    if written {
+                        "frozen in"
+                    } else {
+                        "is already frozen in"
+                    },
+                    file.display()
+                ),
+                json!({ "ok": true, "contract_version": version, "file": file, "written": written }),
+            )
+        }
+    }
 }
 
 fn release(p: &Project, hash: &str) -> CmdResult {

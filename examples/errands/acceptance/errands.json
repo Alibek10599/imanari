@@ -1,0 +1,11 @@
+{
+  "name": "an errand needs a sensible priority and is finished once by its owner",
+  "covers": ["errands/action/add_errand", "errands/action/finish", "errands/action/list_errands"],
+  "steps": [
+    { "as": "a", "action": "add_errand", "input": { "title": "Pick up the parcel", "priority": 9, "urgent": false }, "expect": { "status": 422, "error": "RULE_FAILED" } },
+    { "as": "a", "action": "add_errand", "input": { "title": "Pick up the parcel", "priority": 2, "urgent": true }, "expect": { "status": 200, "data": { "title": "Pick up the parcel", "priority": 2, "urgent": true, "done": false, "revision": 1 } }, "save": "e" },
+    { "as": "b", "action": "finish", "input": { "id": "$e.id", "revision": 1 }, "expect": { "status": 404 } },
+    { "as": "a", "action": "finish", "input": { "id": "$e.id", "revision": 1 }, "expect": { "status": 200, "data": { "done": true, "revision": 2 } } },
+    { "as": "a", "action": "finish", "input": { "id": "$e.id", "revision": 1 }, "expect": { "status": 409 } }
+  ]
+}
