@@ -38,4 +38,4 @@ If you change benchmark-sensitive code in `runtime/` or `src/codegen.rs`, run `t
 
 ## License
 
-Unless you explicitly state otherwise, any contribution you intentionally submit for inclusion in Imanari, as defined in the Apache-2.0 license, is dual-licensed under MIT and Apache-2.0, without any additional terms or conditions.
+Unless you explicitly state otherwise, any contribution you intentionally submit for inclusion in Imanari is licensed under the [Imanari License](LICENSE), without any additional terms or conditions.
