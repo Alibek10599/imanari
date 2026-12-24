@@ -601,7 +601,7 @@ fn build_image(p: &Project, c: &Compiled, repo: &str) -> Result<Json, Fail> {
          ENV RUSTUP_TOOLCHAIN={channel} CARGO_TARGET_DIR=/target\n\
          WORKDIR /src\n\
          COPY . .\n\
-         RUN --mount=type=cache,target=/usr/local/cargo/registry --mount=type=cache,target=/target \
+         RUN --mount=type=cache,sharing=locked,target=/usr/local/cargo/registry --mount=type=cache,sharing=locked,target=/target \
          cargo build --release --manifest-path app/Cargo.toml \
          && install -D /target/release/{package} /out/app && install -d /out/data\n\
          FROM {RUN_IMAGE}\n\
