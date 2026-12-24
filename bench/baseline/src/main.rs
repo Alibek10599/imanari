@@ -182,6 +182,7 @@ static SPEC: rt::AppSpec = rt::AppSpec {
         },
     ],
     adapters: &[],
+    remedies: &[],
     workflows: &[],
 };
 

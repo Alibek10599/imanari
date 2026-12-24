@@ -65,7 +65,7 @@ The first `nari build` compiles Axum, SQLx and Tokio in release mode, which take
 | `nari diff --base PATH` | Diff behavior and dependencies against another snapshot |
 | `nari status` / `nari incidents [--id ID]` | Show supervisor state, live per-action metrics, and redacted incident records |
 | `nari repair ID --proposer fixture\|file:PATH` | Run the isolated repair pipeline; never releases |
-| `nari apply-repair ID --candidate HASH` | Explicit local apply after rechecking hashes and protected tests |
+| `nari apply-repair ID --candidate HASH` | Explicit local apply after rechecking hashes and protected tests. With `automatic_release = true`, `nari repair` does this itself for a one-action fix, once per failure signature |
 | `nari bench [--quick]` | Benchmark report in `.nari/bench/report.json` |
 | `nari plan [--name N] [--port P] [--database-url-env VAR]` | Build the app's Docker image and write a reviewable plan to `.nari/deploy/plans/<hash>.json` |
 | `nari release HASH` | Apply exactly that plan after hash, source, artifact and drift checks, then wait for readiness |
@@ -196,9 +196,9 @@ Implemented:
 - Rust and web generation with SQLite or PostgreSQL persistence, and additive schema migrations on startup.
 - Local development identity and OpenID Connect sign-in, with CSRF, Origin and Host checks, idempotency receipts, and revision checks.
 - Request telemetry, and Docker deployments from reviewed plans with blue-green releases and evidence-gated canaries.
-- Supervisor with persisted budgets and reconciliation, and incident records.
+- Supervisor with persisted budgets and reconciliation, incident records, and declared remedies ranked by what resolved the same failure before.
 - Context bundles, behavior diff, and stale-patch rejection.
-- The isolated repair pipeline with explicit apply, and the benchmark harness.
+- The isolated repair pipeline with explicit apply or a narrowly scoped automatic release, and the benchmark harness.
 
 Unsupported so far, each rejected with a diagnostic:
 
@@ -206,7 +206,6 @@ Unsupported so far, each rejected with a diagnostic:
 - Inbound webhooks, reading adapter responses, extensions with crate dependencies, and access policy expressions.
 - Public or anonymous access, list filters, and floats or other types beyond Text, Bool, UUID and Int.
 - Division and text operators other than equality.
-- `automatic_release = true`.
 - Live LLM proposers.
 
 ## Limits and non-claims

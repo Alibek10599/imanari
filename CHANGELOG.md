@@ -12,9 +12,12 @@ All notable changes to Imanari are documented here. The format follows [Keep a C
 
 - Canary releases. An optional `canary NAME { traffic_percent; window_seconds; min_requests; max_server_error_increase; max_rejection_increase; max_latency_ratio_percent; }` block makes `nari release` send that share of clients to the new color for the window and compare both colors' metrics. The new color is promoted only if both served enough requests and every check passes; otherwise the release ends `canary_rejected`, traffic returns to the old color and the release record keeps the evidence. Plans state the strategy and why a canary is skipped (first release, or a baseline without metrics).
 - Every released container now gets a random owner token, so its `/_nari/metrics` can be read from inside the deployment network.
+- Remedies: `remedy NAME { on; adapter; operation; max_uses; window_seconds; verify_seconds; compensation = none; }` declares a call to an outside system that the supervisor may make when the backend fails. For each failure signature the supervisor ranks the restart and the matching remedies by recorded outcome: what resolved it before, then what is untried, then what did not help. A recovery that does not hold becomes `recurred` and stops counting. Each incident stores the ranking.
+- `automatic_release = true` in the `repair` block. `nari repair` then applies a validated candidate itself, if it changes one action and no fix for the same failure signature was released automatically before. Incidents end `repaired_by_automatic_release`, and each apply records whether the policy or an operator authorized it.
 
 ### Fixed
 
+- Two `nari plan` runs on one Docker engine no longer corrupt the shared build cache; the cache mounts are locked.
 - `nari repair` deletes the sandbox build directory of each attempt and apply when it finishes. Each one used to stay under `.nari/repair` and take several GB.
 
 ## [0.4.0] - 2026-12-20

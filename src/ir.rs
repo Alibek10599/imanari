@@ -29,6 +29,8 @@ pub struct App {
     pub repair: Repair,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub canary: Option<Canary>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub remedies: Vec<Remedy>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -562,6 +564,19 @@ pub struct Canary {
     pub max_server_error_increase: u32,
     pub max_rejection_increase: u32,
     pub max_latency_ratio_percent: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Remedy {
+    pub id: String,
+    pub name: String,
+    pub on: Vec<String>,
+    pub adapter: String,
+    pub operation: String,
+    pub max_uses: u32,
+    pub window_seconds: u32,
+    pub verify_seconds: u32,
+    pub compensation: String,
 }
 
 impl App {

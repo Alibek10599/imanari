@@ -81,6 +81,13 @@ pub struct AdapterSpec {
     pub timeout_ms: u64,
 }
 
+pub struct RemedySpec {
+    pub name: &'static str,
+    pub adapter: &'static str,
+    pub method: &'static str,
+    pub path: &'static str,
+}
+
 #[cfg_attr(not(feature = "adapters"), allow(dead_code))]
 struct Endpoint {
     name: &'static str,
@@ -186,6 +193,7 @@ pub struct AppSpec {
     pub actions: &'static [ActionSpec],
     pub adapters: &'static [AdapterSpec],
     pub workflows: &'static [WorkflowSpec],
+    pub remedies: &'static [RemedySpec],
 }
 
 #[derive(Debug)]
@@ -1195,6 +1203,82 @@ async fn run_step(
 }
 
 #[cfg(feature = "adapters")]
+async fn deliver(
+    http: &reqwest::Client,
+    ep: &Endpoint,
+    method: &str,
+    path: &str,
+    body: String,
+    key: &str,
+) -> Result<u16, &'static str> {
+    let method = reqwest::Method::from_bytes(method.as_bytes()).unwrap_or(reqwest::Method::POST);
+    let mut req = http
+        .request(method, format!("{}{path}", ep.url))
+        .timeout(ep.timeout)
+        .header("content-type", "application/json")
+        .header("idempotency-key", key)
+        .header("user-agent", "imanari-runtime")
+        .body(body);
+    if let Some(secret) = &ep.secret {
+        req = req.bearer_auth(secret);
+    }
+    match req.send().await {
+        Ok(resp) => Ok(resp.status().as_u16()),
+        Err(e) if e.is_timeout() => Err("timeout"),
+        Err(_) => Err("unreachable"),
+    }
+}
+
+#[cfg(feature = "adapters")]
+async fn remedy_call(remedy: &RemedySpec, endpoints: &[Endpoint], key: &str) -> String {
+    let Some(ep) = endpoints.iter().find(|e| e.name == remedy.adapter) else {
+        return "unknown_adapter".into();
+    };
+    let Ok(http) = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+    else {
+        return "unreachable".into();
+    };
+    match deliver(&http, ep, remedy.method, remedy.path, "{}".into(), key).await {
+        Ok(status) => status.to_string(),
+        Err(label) => label.into(),
+    }
+}
+
+#[cfg(not(feature = "adapters"))]
+async fn remedy_call(_: &RemedySpec, _: &[Endpoint], _: &str) -> String {
+    "adapters_disabled".into()
+}
+
+async fn remedy(spec: &AppSpec, name: &str) -> ExitCode {
+    let Some(remedy) = spec.remedies.iter().find(|r| r.name == name) else {
+        log(&format!("unknown remedy '{name}'"));
+        return ExitCode::from(EXIT_CONFIG);
+    };
+    let status = if egress_off() {
+        "held".to_string()
+    } else {
+        match endpoints(spec) {
+            Ok(endpoints) => {
+                let key = std::env::var("NARI_REMEDY_KEY").unwrap_or_else(|_| new_uuid());
+                remedy_call(remedy, &endpoints, &format!("nari-remedy-{key}")).await
+            }
+            Err(m) => {
+                log(&m);
+                return ExitCode::from(EXIT_CONFIG);
+            }
+        }
+    };
+    let ok = status.parse::<u16>().is_ok_and(|s| (200..300).contains(&s));
+    println!(
+        "NARI_REMEDY {}",
+        json!({ "name": remedy.name, "adapter": remedy.adapter, "status": status, "ok": ok })
+    );
+    ExitCode::SUCCESS
+}
+
+#[cfg(feature = "adapters")]
 async fn send(
     app: &Arc<Shared>,
     adapter: &'static str,
@@ -1209,21 +1293,9 @@ async fn send(
     let Some(ep) = app.endpoints.iter().find(|e| e.name == adapter) else {
         return StepOutcome::Failed("UNKNOWN_ADAPTER".into());
     };
-    let method = reqwest::Method::from_bytes(method.as_bytes()).unwrap_or(reqwest::Method::POST);
-    let mut req = app
-        .http
-        .request(method, format!("{}{path}", ep.url))
-        .timeout(ep.timeout)
-        .header("content-type", "application/json")
-        .header("idempotency-key", key)
-        .header("user-agent", "imanari-runtime")
-        .body(Value::Object(map).to_string());
-    if let Some(secret) = &ep.secret {
-        req = req.bearer_auth(secret);
-    }
-    let (outcome, label) = match req.send().await {
-        Ok(resp) => {
-            let status = resp.status().as_u16();
+    let body = Value::Object(map).to_string();
+    let (outcome, label) = match deliver(&app.http, ep, method, path, body, key).await {
+        Ok(status) => {
             let code = format!("ADAPTER_HTTP_{status}");
             match status {
                 200..=299 => (StepOutcome::Next(now_ms()), status.to_string()),
@@ -1231,13 +1303,9 @@ async fn send(
                 _ => (StepOutcome::Failed(code), status.to_string()),
             }
         }
-        Err(e) if e.is_timeout() => (
-            StepOutcome::Retry("ADAPTER_TIMEOUT".into()),
-            "timeout".into(),
-        ),
-        Err(_) => (
-            StepOutcome::Retry("ADAPTER_UNREACHABLE".into()),
-            "unreachable".into(),
+        Err(label) => (
+            StepOutcome::Retry(format!("ADAPTER_{}", label.to_uppercase())),
+            label.to_string(),
         ),
     };
     if let Ok(mut stats) = app.egress.lock() {
@@ -2549,7 +2617,7 @@ fn parse_fault(f: &str) -> Result<Option<(FaultPoint, String)>, String> {
         "crash_before_commit" => FaultPoint::BeforeCommit,
         "crash_after_commit" => FaultPoint::AfterCommit,
         "crash_on_request" => FaultPoint::OnRequest,
-        "crash_on_start" => return Ok(None),
+        "crash_on_start" | "crash_while_file" => return Ok(None),
         _ => return Err(format!("unknown NARI_FAULT '{f}'")),
     };
     Ok(Some((p, action.to_string())))
@@ -3007,6 +3075,9 @@ async fn serve(spec: &'static AppSpec) -> ExitCode {
             return ExitCode::from(EXIT_CONFIG);
         }
     };
+    if let Ok(name) = std::env::var("NARI_REMEDY") {
+        return remedy(spec, &name).await;
+    }
     let fault = match cfg.fault.as_deref().map(parse_fault).transpose() {
         Ok(f) => f.flatten(),
         Err(e) => {
@@ -3014,7 +3085,12 @@ async fn serve(spec: &'static AppSpec) -> ExitCode {
             return ExitCode::from(EXIT_CONFIG);
         }
     };
-    if cfg.fault.as_deref() == Some("crash_on_start") {
+    let blocked = cfg
+        .fault
+        .as_deref()
+        .and_then(|f| f.strip_prefix("crash_while_file:"))
+        .is_some_and(|path| std::path::Path::new(path).exists());
+    if blocked || cfg.fault.as_deref() == Some("crash_on_start") {
         log("fault injection crash_on_start");
         std::process::abort();
     }
