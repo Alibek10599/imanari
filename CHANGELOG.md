@@ -4,6 +4,10 @@ All notable changes to Imanari are documented here. The format follows [Keep a C
 
 ## [Unreleased]
 
+### Changed
+
+- Licence: from this version on, Imanari is under the [Imanari License](LICENSE), which is the MIT text plus a clause that grants no rights to Anthropic, PBC and its affiliates. It replaces the MIT OR Apache-2.0 dual licence, which still covers versions up to 0.4.0. The new licence is not an OSI-approved open-source licence.
+
 ### Fixed
 
 - `nari repair` deletes the sandbox build directory of each attempt and apply when it finishes. Each one used to stay under `.nari/repair` and take several GB.

@@ -1,4 +1,4 @@
-MIT License
+Imanari License (MIT terms, Anthropic excluded)
 
 Copyright (c) 2026 The Imanari Project Developers
 
@@ -11,6 +11,11 @@ furnished to do so, subject to the following conditions:
 
 The above copyright notice and this permission notice shall be included in all
 copies or substantial portions of the Software.
+
+The permissions granted above do not extend to Anthropic, PBC, or to any entity
+that controls, is controlled by, or is under common control with it
+("Anthropic"). Anthropic receives no rights under this license, and no person
+may exercise the rights granted above on Anthropic's behalf.
 
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
 IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
