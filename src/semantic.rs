@@ -378,6 +378,7 @@ impl<'a> Checker<'a> {
                 "runtime",
                 "recovery",
                 "repair",
+                "canary",
             ],
             true,
         );
@@ -479,6 +480,19 @@ impl<'a> Checker<'a> {
             .blocks("repair")
             .next()
             .and_then(|b| self.repair(b, &actions, &action_blocks));
+        let canaries: Vec<&Block> = top.blocks("canary").collect();
+        if let Some(extra) = canaries.get(1) {
+            self.err(
+                "E_DUPLICATE",
+                "at most one canary block is allowed",
+                extra.span,
+                &app_id,
+            );
+        }
+        let canary = match canaries.first() {
+            Some(b) => Some(self.canary(b)?),
+            None => None,
+        };
         Some(App {
             id: app_id,
             name: self.app.clone(),
@@ -493,6 +507,7 @@ impl<'a> Checker<'a> {
             runtime: runtime?,
             recovery: recovery?,
             repair: repair?,
+            canary,
         })
     }
 
@@ -2566,6 +2581,41 @@ impl<'a> Checker<'a> {
         })
     }
 
+    fn canary(&mut self, b: &'a Block) -> Option<Canary> {
+        let id = self.id(&["canary", &b.name.name]);
+        let s = self.scope(
+            id.clone(),
+            b.span,
+            &b.entries,
+            &[
+                "traffic_percent",
+                "window_seconds",
+                "min_requests",
+                "max_server_error_increase",
+                "max_rejection_increase",
+                "max_latency_ratio_percent",
+            ],
+            &[],
+            false,
+        );
+        let traffic = self.int(&s, "traffic_percent", 1, 50);
+        let window = self.int(&s, "window_seconds", 5, 3600);
+        let requests = self.int(&s, "min_requests", 1, 1_000_000);
+        let errors = self.int(&s, "max_server_error_increase", 0, 100);
+        let rejections = self.int(&s, "max_rejection_increase", 0, 100);
+        let latency = self.int(&s, "max_latency_ratio_percent", 100, 1000);
+        Some(Canary {
+            id,
+            name: b.name.name.clone(),
+            traffic_percent: traffic? as u32,
+            window_seconds: window? as u32,
+            min_requests: requests? as u32,
+            max_server_error_increase: errors? as u32,
+            max_rejection_increase: rejections? as u32,
+            max_latency_ratio_percent: latency? as u32,
+        })
+    }
+
     fn repair(
         &mut self,
         b: &'a Block,
@@ -2800,6 +2850,9 @@ pub fn build_graph(app: &App) -> Graph {
     node(&app.runtime.id, "runtime");
     node(&app.recovery.id, "recovery");
     node(&app.repair.id, "repair");
+    if let Some(c) = &app.canary {
+        node(&c.id, "canary");
+    }
     for x in &app.extensions {
         node(&x.id, "extension");
         edge(&x.id, "compiled_into", &backend);
@@ -2968,6 +3021,9 @@ pub fn build_graph(app: &App) -> Graph {
     }
     edge(&app.identity.id, "configures", &backend);
     edge(&app.recovery.id, "recovers", &backend);
+    if let Some(c) = &app.canary {
+        edge(&c.id, "gates", &backend);
+    }
     for a in &app.repair.editable_actions {
         edge(&app.repair.id, "may_edit", &action_id(a));
     }

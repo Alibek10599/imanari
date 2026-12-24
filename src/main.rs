@@ -581,6 +581,14 @@ fn plan(p: &Project, o: &imanari::deploy::PlanOptions) -> CmdResult {
         .flatten()
         .filter_map(|s| s.as_str())
         .collect();
+    if let Some(policy) = plan["strategy"]["policy"].as_object() {
+        human.push_str(&format!(
+            "\n  canary: {}% of clients for {} s, at least {} requests per color",
+            policy["traffic_percent"], policy["window_seconds"], policy["min_requests"]
+        ));
+    } else if let Some(reason) = plan["strategy"]["reason"].as_str() {
+        human.push_str(&format!("\n  canary: skipped, {reason}"));
+    }
     human.push_str(&format!(
         "\n  schema: {}\n  database: {}\n  identity: {}, {}\n  cost: ${}/month as of {} ({})\napply with: nari release {}",
         if steps.is_empty() {
@@ -611,6 +619,12 @@ fn release(p: &Project, hash: &str) -> CmdResult {
         r.record["image"].as_str().unwrap_or_default(),
         r.record["release_id"].as_str().unwrap_or_default()
     );
+    if r.record["canary"].is_object() {
+        human.push_str(&format!(
+            "\ncanary promoted: {} requests against {} on the baseline, every check passed",
+            r.record["canary"]["canary"]["requests"], r.record["canary"]["baseline"]["requests"]
+        ));
+    }
     if let Some(url) = &r.bootstrap {
         human.push_str(&format!("\nopen: {url}"));
     }

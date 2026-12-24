@@ -27,6 +27,8 @@ pub struct App {
     pub runtime: Runtime,
     pub recovery: Recovery,
     pub repair: Repair,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub canary: Option<Canary>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -548,6 +550,18 @@ pub struct Repair {
     pub max_attempts: u32,
     pub editable_actions: Vec<String>,
     pub automatic_release: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Canary {
+    pub id: String,
+    pub name: String,
+    pub traffic_percent: u32,
+    pub window_seconds: u32,
+    pub min_requests: u32,
+    pub max_server_error_increase: u32,
+    pub max_rejection_increase: u32,
+    pub max_latency_ratio_percent: u32,
 }
 
 impl App {

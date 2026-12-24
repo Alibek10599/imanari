@@ -121,6 +121,8 @@ Releases are blue-green. An nginx proxy (`<name>-proxy`, pinned `nginx:1.30.6-al
 3. Reloads the proxy to route to the new color, and confirms through the proxy that the new version answers.
 4. Lets the old color drain for five seconds, then stops it.
 
+An app with a `canary` block is released as a canary instead of switching at step 3. The proxy sends the declared share of clients to the new color for the declared window, and the release compares both colors' request counts, 5xx and 4xx shares and p95 latency. The new color takes all traffic only if every check passes. If a check fails, or too few requests arrived to judge, everyone is routed back and the new color is removed (`canary_rejected`); the release record keeps the numbers. The first release of an app has nothing to compare against and is plain blue-green, and the plan says so.
+
 If the new color never becomes ready, it is removed and traffic never moves (`aborted`). If it fails after the switch, the proxy routes back (`rolled_back`). Schema changes are additive, so the old color keeps working against the migrated database while both run. Sign-in sessions of `mode = oidc` apps are stored in the database and survive the switch.
 
 A `local_dev` app can only be planned as a preview: the container is published on the host's loopback interface. Production plans (`--production`) need `mode = oidc`, an https `--public-url`, and optionally `--oidc-secret-env VAR` and `--publish-address`; terminate TLS for the public URL in front of the container. With `--database-url-env VAR`, the container uses PostgreSQL and reads the URL from `VAR` at release time. The value never reaches the plan or the release record, but Docker keeps container environment in its own configuration.
@@ -193,7 +195,7 @@ Implemented:
 - Outbound adapters: declared HTTPS operations that workflow steps call with an idempotency key, at least once, with destinations listed in production plans.
 - Rust and web generation with SQLite or PostgreSQL persistence, and additive schema migrations on startup.
 - Local development identity and OpenID Connect sign-in, with CSRF, Origin and Host checks, idempotency receipts, and revision checks.
-- Request telemetry, and Docker deployments from reviewed plans with blue-green releases.
+- Request telemetry, and Docker deployments from reviewed plans with blue-green releases and evidence-gated canaries.
 - Supervisor with persisted budgets and reconciliation, and incident records.
 - Context bundles, behavior diff, and stale-patch rejection.
 - The isolated repair pipeline with explicit apply, and the benchmark harness.
@@ -204,7 +206,7 @@ Unsupported so far, each rejected with a diagnostic:
 - Inbound webhooks, reading adapter responses, extensions with crate dependencies, and access policy expressions.
 - Public or anonymous access, list filters, and floats or other types beyond Text, Bool, UUID and Int.
 - Division and text operators other than equality.
-- `automatic_release = true`, and canary releases that split traffic between versions.
+- `automatic_release = true`.
 - Live LLM proposers.
 
 ## Limits and non-claims

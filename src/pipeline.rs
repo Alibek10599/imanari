@@ -40,12 +40,15 @@ pub fn cargo() -> PathBuf {
 }
 
 pub fn policy_hash(c: &Compiled) -> String {
-    let policy = json!({
+    let mut policy = json!({
         "identity": ir::to_json(&c.app.identity),
         "recovery": ir::to_json(&c.app.recovery),
         "repair": ir::to_json(&c.app.repair),
         "runtime": ir::to_json(&c.app.runtime),
     });
+    if let Some(canary) = &c.app.canary {
+        policy["canary"] = ir::to_json(canary);
+    }
     ir::sha256_hex(ir::canonical_compact(&policy).as_bytes())
 }
 
