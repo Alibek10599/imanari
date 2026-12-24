@@ -168,6 +168,7 @@ pub fn check_scope(
             "repair",
             "canary",
             "remedies",
+            "mobile",
             "targets",
             "entities",
             "screens",

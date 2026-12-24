@@ -31,6 +31,8 @@ pub struct App {
     pub canary: Option<Canary>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub remedies: Vec<Remedy>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mobile: Option<Mobile>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -567,6 +569,24 @@ pub struct Canary {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Mobile {
+    pub id: String,
+    pub name: String,
+    pub contract_version: u32,
+    pub min_client_version: u32,
+    pub offline: Vec<Offline>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Offline {
+    pub id: String,
+    pub action: String,
+    pub max_queued: u32,
+    pub max_age_seconds: u32,
+    pub on_conflict: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Remedy {
     pub id: String,
     pub name: String,
@@ -782,7 +802,7 @@ impl Compiled {
     }
 }
 
-fn type_json(t: &Type) -> Json {
+pub fn type_json(t: &Type) -> Json {
     match t {
         Type::Text {
             min_length,

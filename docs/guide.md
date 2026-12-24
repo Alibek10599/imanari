@@ -137,7 +137,7 @@ app hello {
 Read it top to bottom:
 
 1. `imanari "0.1";` names the language version. Every file starts with it.
-2. `app hello { … }` holds everything else. `targets = [web];` is the only target in 0.1.
+2. `app hello { … }` holds everything else. `targets = [web];` builds the browser app; [Mobile clients](#mobile-clients) adds `ios` and `android`.
 3. `identity` says how people sign in. `local_dev` gives you two seeded users on your own machine.
 4. `entity Greeting` is the stored record. It has a `text` and an `owner`.
 5. `action say` inserts a greeting. The text comes from the request and the owner comes from the session.
@@ -572,7 +572,7 @@ The generated page uses native browser controls. It shows loading, empty and err
 
 ## Policy blocks
 
-Every app has exactly one `identity`, `runtime`, `recovery` and `repair` block. It may have one `canary` block and any number of `remedy` blocks.
+Every app has exactly one `identity`, `runtime`, `recovery` and `repair` block. It may have one `canary` block and any number of `remedy` blocks. An app with mobile targets also has one `mobile` block, described in [Mobile clients](#mobile-clients).
 
 `identity` chooses how users sign in. `mode = local_dev` is for development on your own machine. `mode = oidc` with an `issuer` and a `client_id` signs users in through an OpenID Connect provider.
 
@@ -620,6 +620,119 @@ canary guarded {
 For `window_seconds`, `traffic_percent` of clients use the new version. It is promoted only if both versions served at least `min_requests` requests, the new one stayed healthy, its share of 5xx and of 4xx answers is at most that many percentage points above the old one's, and its p95 latency is within the ratio. Otherwise, including when too few requests arrived, everyone goes back to the old version and the new one is removed.
 
 `repair` limits what an automated fix may touch. `editable_actions` lists the actions whose `set` bindings a repair may change. `max_attempts = 0` with an empty list, as in the hello program, switches repair off. With `automatic_release = false`, a validated fix is only applied when you run `nari apply-repair`. With `true`, `nari repair` applies it itself, but only a fix that changes one action, and only once per kind of failure: if the same failure comes back, the next fix waits for you.
+
+## Mobile clients
+
+Add `ios`, `android` or both to `targets` and the same program also builds native client libraries:
+
+```nari
+targets = [web, ios, android];
+```
+
+`web` stays in the list, and the app then needs one `mobile` block:
+
+```nari
+mobile clients {
+  contract_version = 1;
+  min_client_version = 1;
+
+  offline finish {
+    max_queued = 50;
+    max_age_seconds = 86400;
+    on_conflict = discard;
+  }
+}
+```
+
+`examples/errands` is a complete program with both targets.
+
+### What gets built
+
+`nari build` adds three things under `.nari/generated`:
+
+| Path | What it is |
+| --- | --- |
+| `ios/` | A Swift package, `<App>Client`, with SwiftUI views |
+| `android/` | A Gradle library module in the package `nari.<app>`, with Compose views |
+| `mobile/contract.json` | The API contract both were generated from |
+
+Each library has a record type per entity, one function per action, and one view per screen with the same forms, lists and buttons as the browser page. They are libraries, not apps: you create the app project, add the library, and show its root view. Signing, icons and store packaging stay in your project.
+
+In a SwiftUI app:
+
+```swift
+import ErrandsClient
+import SwiftUI
+
+@main
+struct ErrandsMobile: App {
+    private let api = ErrandsApi(
+        baseURL: URL(string: "https://errands.example.com")!,
+        store: FileStore(directory: URL.applicationSupportDirectory.appending(path: "errands"))
+    )
+
+    var body: some Scene {
+        WindowGroup { ErrandsApp(api: api) }
+    }
+}
+```
+
+In an Android activity:
+
+```kotlin
+class MainActivity : ComponentActivity() {
+    private lateinit var api: ErrandsApi
+    private lateinit var app: NariApp
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        api = ErrandsApi("https://errands.example.com", FileStore(File(filesDir, "errands")))
+        app = NariApp(api.client)
+        setContent { ErrandsApp(app, api) }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        intent.dataString?.let { url -> lifecycleScope.launch { app.finishSignIn(url) } }
+    }
+}
+```
+
+The store is the one place where the library hands data to your app: it holds the session and the offline queue. `FileStore` keeps them in the app's private files. Implement `NariStore` yourself to keep them in the Keychain or the Keystore.
+
+You can also skip the views and call the API directly, for example `try await api.addErrand(priority: 2, title: "Pick up the parcel", urgent: false)`.
+
+### Signing in
+
+With `mode = oidc`, the sign-in button opens the system browser. After the user signs in, the backend redirects to `nari-<app>://signin`. On iOS the generated view receives that redirect itself. On Android, add an intent filter for the scheme to the activity above, which passes the URL to `finishSignIn`.
+
+With `mode = local_dev`, the sign-in view asks for the bootstrap URL that `nari dev` prints. Paste it before opening it in a browser, because it works once. An Android emulator reaches `nari dev` after `adb reverse tcp:PORT tcp:PORT`, and a development build must allow plain http.
+
+### Contract versions
+
+A phone keeps the client it installed, so the backend has to keep serving older clients. The contract is what a client relies on: the fields of each entity and the inputs and results of each action.
+
+1. Run `nari contract freeze`. It writes `contracts/1.json`. Commit it.
+2. From then on `nari check` fails with `E_CONTRACT_CHANGED` if the API no longer matches that file.
+3. To change the API, raise `contract_version` and freeze again.
+4. With `min_client_version = 1`, the new API must still work for a client built against version 1. Adding an action, adding a field with a default, and widening a text bound are fine. Removing or narrowing something, or adding an input, fails with `E_CLIENT_INCOMPATIBLE` and says what would break.
+5. Raise `min_client_version` when you decide to stop serving old clients. They get an "Update required" screen instead of errors.
+
+`nari plan` refuses to deploy an app whose current contract is not frozen.
+
+### Working offline
+
+By default an action needs a connection, and the view says so when there is none. An `offline` block lets one action wait on the device instead:
+
+| Situation | What happens |
+| --- | --- |
+| No connection when the user saves | The change is stored on the device, up to `max_queued` per action |
+| The connection returns | Stored changes are sent in order, each one once, even if an earlier attempt did arrive |
+| The record changed in the meantime, or a rule now rejects the change | The change is dropped and the user is told; that is `on_conflict = discard` |
+| A change waited longer than `max_age_seconds` | It is dropped unsent |
+| The backend is down or busy, or wants a new sign-in | Stored changes are kept and sent later |
+
+Lists always need a connection; nothing is shown from a cache.
 
 ## Ownership
 
@@ -708,6 +821,6 @@ These are rejected with a diagnostic rather than half-supported:
 - Division and text operators other than equality. Write an extension instead.
 - Floats, dates, nullable fields and references between entities.
 - Custom JavaScript, extensions with crate dependencies, calls to external services from anywhere but a workflow step, and reading their answers.
-- Mobile targets.
+- Offline reads, merging offline changes, and generated mobile app shells.
 
 For deployment with Docker, sign-in with OpenID Connect and the repair pipeline, continue with the [README](../README.md). For exact rules, see the [specification](spec.md).

@@ -36,10 +36,21 @@ jobs:
       NARI_REQUIRE_BROWSER: 1
       NARI_REQUIRE_POSTGRES: 1
       NARI_REQUIRE_DOCKER: ${{ matrix.os == 'ubuntu-latest' && '1' || '' }}
+      NARI_REQUIRE_ANDROID: ${{ matrix.os == 'ubuntu-latest' && '1' || '' }}
+      NARI_REQUIRE_SWIFT: ${{ matrix.os == 'macos-latest' && '1' || '' }}
     steps:
       - uses: actions/checkout@v5
       - run: rustup toolchain install
       - if: runner.os == 'macOS'
         run: ls /opt/homebrew/opt/postgresql@*/bin/initdb || brew install postgresql@16
+      - if: runner.os == 'Linux'
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - if: runner.os == 'Linux'
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --workspace

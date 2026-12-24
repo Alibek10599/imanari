@@ -81,11 +81,13 @@ pub fn example(name: &str) -> Built {
         let p = entry.unwrap().path();
         std::fs::copy(&p, dir.join("acceptance").join(p.file_name().unwrap())).unwrap();
     }
-    if from.join("extensions").is_dir() {
-        std::fs::create_dir_all(dir.join("extensions")).unwrap();
-        for entry in std::fs::read_dir(from.join("extensions")).unwrap() {
-            let p = entry.unwrap().path();
-            std::fs::copy(&p, dir.join("extensions").join(p.file_name().unwrap())).unwrap();
+    for extra in ["extensions", "contracts"] {
+        if from.join(extra).is_dir() {
+            std::fs::create_dir_all(dir.join(extra)).unwrap();
+            for entry in std::fs::read_dir(from.join(extra)).unwrap() {
+                let p = entry.unwrap().path();
+                std::fs::copy(&p, dir.join(extra).join(p.file_name().unwrap())).unwrap();
+            }
         }
     }
     let project = Project::locate(Some(dir)).unwrap();

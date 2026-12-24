@@ -58,7 +58,7 @@ The first `nari build` compiles Axum, SQLx and Tokio in release mode, which take
 | `nari init NAME` | Create `NAME/` with an example app and protected tests; never overwrites |
 | `nari fmt [--check]` | Format deterministically, preserving comments; refuses output that changes semantics |
 | `nari check` | Validate offline, with diagnostics that carry file, line, column, byte span and node id |
-| `nari build` | Write IR, graph, Rust backend, web files and the artifact manifest, then compile |
+| `nari build` | Write IR, graph, Rust backend, web files, mobile client libraries for `ios` and `android` targets, and the artifact manifest, then compile |
 | `nari dev [--acknowledge]` | Run the supervisor and app; `--acknowledge` clears `StoppedNeedsAttention` and keeps the restart history |
 | `nari test` | Run generated contract checks plus the protected tests in `acceptance/*.json`; failures become incidents |
 | `nari context ID [--max-bytes N]` | Write `.nari/context/<id>/context.md` and `manifest.json` |
@@ -69,6 +69,7 @@ The first `nari build` compiles Axum, SQLx and Tokio in release mode, which take
 | `nari bench [--quick]` | Benchmark report in `.nari/bench/report.json` |
 | `nari plan [--name N] [--port P] [--database-url-env VAR]` | Build the app's Docker image and write a reviewable plan to `.nari/deploy/plans/<hash>.json` |
 | `nari release HASH` | Apply exactly that plan after hash, source, artifact and drift checks, then wait for readiness |
+| `nari contract freeze` / `nari contract show` | Freeze the API contract into `contracts/<version>.json`, or print it |
 
 Every command accepts `--project PATH` and `--json`.
 
@@ -173,6 +174,7 @@ The suites build generated apps into `target/nari-apps` and run real HTTP agains
 | `src/syntax.rs`, `src/fmt.rs` | Parser with byte spans and comments, and the formatter |
 | `src/semantic.rs`, `src/ir.rs` | Schema, type and reference checks, typed IR, graph, canonical JSON and SHA-256 hashes |
 | `src/codegen.rs`, `src/web/` | Rust handler generation (parameterized SQL, structurally escaped literals) and web assets |
+| `src/mobile.rs`, `src/mobile/`, `src/contract.rs` | Swift and Kotlin client generation, the client support libraries, and contract freezing with the compatibility check |
 | `src/pipeline.rs` | Artifacts, cargo invocation as an argv array, and mapping rustc errors back to Imanari spans |
 | `runtime/` | `imanari-runtime`: sessions, CSRF/Origin/Host checks, limits, idempotent transactions, readiness |
 | `src/testrun.rs`, `src/launch.rs`, `src/http.rs` | Contract checks, the protected test runner, app launcher, and a minimal HTTP client |
@@ -180,7 +182,7 @@ The suites build generated apps into `target/nari-apps` and run real HTTP agains
 | `src/supervisor.rs` | Supervisor, control DB, restart budget, reconciliation, and incidents |
 | `src/repair.rs`, `src/sandbox.rs` | Repair state machine, fixture proposer, Seatbelt sandbox, and precedents |
 | `src/bench.rs`, `bench/baseline/` | Benchmark harness and the hand-written baseline backend |
-| `examples/fieldwork/`, `examples/hello/`, `examples/counter/`, `examples/bookmarks/`, `examples/chores/` | Reference app, the guide's hello-world app, an app with expressions and rules, an app with sandboxed Rust extensions, and an app with a durable workflow, each with protected acceptance tests |
+| `examples/fieldwork/`, `examples/hello/`, `examples/counter/`, `examples/bookmarks/`, `examples/chores/`, `examples/errands/` | Reference app, the guide's hello-world app, an app with expressions and rules, an app with sandboxed Rust extensions, an app with a durable workflow, and an app with iOS and Android clients, each with protected acceptance tests |
 | `docs/` | Language guide, specification, decision records and the progress report |
 | `tests/` | Integration suites; `scripts/collect-evidence.sh` exports acceptance evidence |
 
@@ -196,13 +198,15 @@ Implemented:
 - Rust and web generation with SQLite or PostgreSQL persistence, and additive schema migrations on startup.
 - Local development identity and OpenID Connect sign-in, with CSRF, Origin and Host checks, idempotency receipts, and revision checks.
 - Request telemetry, and Docker deployments from reviewed plans with blue-green releases and evidence-gated canaries.
+- Mobile clients: generated Swift (SwiftUI) and Kotlin (Compose) libraries, frozen contract versions with a checked range of supported clients, per-action offline queues, and sign-in through the system browser.
 - Supervisor with persisted budgets and reconciliation, incident records, and declared remedies ranked by what resolved the same failure before.
 - Context bundles, behavior diff, and stale-patch rejection.
 - The isolated repair pipeline with explicit apply or a narrowly scoped automatic release, and the benchmark harness.
 
 Unsupported so far, each rejected with a diagnostic:
 
-- Mobile targets, identity providers other than OpenID Connect, and migrations that remove, rename or retype stored data.
+- Identity providers other than OpenID Connect, and migrations that remove, rename or retype stored data.
+- Generated mobile app shells (signing, icons, store packaging), offline reads, and merging offline changes.
 - Inbound webhooks, reading adapter responses, extensions with crate dependencies, and access policy expressions.
 - Public or anonymous access, list filters, and floats or other types beyond Text, Bool, UUID and Int.
 - Division and text operators other than equality.

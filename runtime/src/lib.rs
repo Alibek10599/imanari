@@ -194,6 +194,32 @@ pub struct AppSpec {
     pub adapters: &'static [AdapterSpec],
     pub workflows: &'static [WorkflowSpec],
     pub remedies: &'static [RemedySpec],
+    pub contract_version: u32,
+    pub min_client_version: u32,
+}
+
+fn client_contract(spec: &AppSpec, h: &HeaderMap) -> Result<(), ApiError> {
+    let Some(sent) = header_str(h, "x-nari-contract") else {
+        return Ok(());
+    };
+    match sent.parse::<u32>() {
+        Ok(v) if spec.contract_version == 0 || v > spec.contract_version => Err(ApiError::new(
+            400,
+            "CLIENT_TOO_NEW",
+            "this backend does not serve that contract version yet; try again shortly",
+        )),
+        Ok(v) if v < spec.min_client_version => Err(ApiError::new(
+            426,
+            "CLIENT_TOO_OLD",
+            "this version of the app is no longer supported; update it to continue",
+        )),
+        Ok(_) => Ok(()),
+        Err(_) => Err(ApiError::new(
+            400,
+            "INVALID_INPUT",
+            "X-Nari-Contract must be a contract version number",
+        )),
+    }
 }
 
 #[derive(Debug)]
@@ -1859,6 +1885,7 @@ async fn handle_action(
     body: Result<axum::body::Bytes, ApiError>,
 ) -> Result<Value, ApiError> {
     app.guard(h, true)?;
+    client_contract(app.spec, h)?;
     let spec = app
         .spec
         .actions
@@ -2036,11 +2063,31 @@ async fn session_route(State(app): State<Arc<Shared>>, headers: HeaderMap) -> Re
 }
 
 #[cfg(feature = "oidc")]
-async fn login_route(State(app): State<Arc<Shared>>, headers: HeaderMap) -> Response {
+async fn login_route(
+    State(app): State<Arc<Shared>>,
+    headers: HeaderMap,
+    uri: axum::http::Uri,
+) -> Response {
     let rid = new_uuid();
     let result = app.guard(&headers, false).and_then(|_| {
         let o = app.oidc.as_ref().ok_or_else(ApiError::not_found)?;
-        o.begin()
+        let challenge = uri
+            .query()
+            .unwrap_or_default()
+            .split('&')
+            .find_map(|p| p.strip_prefix("client_challenge="));
+        let valid = |c: &str| c.len() == 64 && c.bytes().all(|b| b.is_ascii_hexdigit());
+        match challenge {
+            Some(c) if app.spec.contract_version > 0 && valid(c) => {
+                o.begin(Some(c.to_ascii_lowercase()))
+            }
+            Some(_) => Err(ApiError::new(
+                400,
+                "INVALID_INPUT",
+                "client_challenge must be the SHA-256 of the verifier as 64 hex characters, and the app must declare mobile clients",
+            )),
+            None => o.begin(None),
+        }
     });
     let resp = match result {
         Ok((url, state)) => {
@@ -2092,64 +2139,168 @@ async fn callback_route(
                 "sign-in state does not match this browser",
             ));
         }
-        let (subject, label) = o.finish(state, code).await?;
+        let (subject, label, handoff) = o.finish(state, code).await?;
         let actor = oidc_actor(&o.issuer, &subject);
-        let token = random_hex(32);
-        let csrf = random_hex(32);
-        {
-            let mut auth = app.auth.lock().expect("auth lock");
-            let now = Instant::now();
-            auth.sessions.retain(|_, s| s.expires > now);
-            if auth.sessions.len() >= MAX_SESSIONS {
-                return Err(ApiError::new(
-                    503,
-                    "UNAVAILABLE",
-                    "too many active sessions; retry later",
-                ));
-            }
-        }
-        let now = now_ms();
-        let expires = now + SESSION_TTL.as_millis() as i64;
-        app.db
-            .execute(
-                "DELETE FROM \"_nari_sessions\" WHERE \"expires_ms\" <= $1",
-                &[now.into()],
-            )
-            .await?;
-        app.db
-            .execute(
-                "INSERT INTO \"_nari_sessions\" (\"token_sha256\", \"actor\", \"label\", \"csrf\", \"expires_ms\") VALUES ($1, $2, $3, $4, $5)",
-                &[
-                    sha256_hex(token.as_bytes()).into(),
-                    actor.as_str().into(),
-                    label.as_str().into(),
-                    csrf.as_str().into(),
-                    expires.into(),
-                ],
-            )
-            .await?;
-        app.auth.lock().expect("auth lock").sessions.insert(
-            token.clone(),
-            Session {
-                actor: Some((label, actor)),
-                csrf,
-                controller: false,
-                expires: Instant::now() + SESSION_TTL,
-            },
+        let clear_login = cookie_header(
+            "nari_login",
+            "",
+            "SameSite=Lax; Path=/_nari/callback; Max-Age=0",
+            app.secure_cookies,
         );
+        if let Some(challenge) = handoff {
+            let code = random_hex(32);
+            let now = now_ms();
+            app.db
+                .execute(
+                    "DELETE FROM \"_nari_handoffs\" WHERE \"expires_ms\" <= $1",
+                    &[now.into()],
+                )
+                .await?;
+            app.db
+                .execute(
+                    "INSERT INTO \"_nari_handoffs\" (\"code_sha256\", \"challenge\", \"actor\", \"label\", \"expires_ms\") VALUES ($1, $2, $3, $4, $5)",
+                    &[
+                        sha256_hex(code.as_bytes()).into(),
+                        challenge.as_str().into(),
+                        actor.as_str().into(),
+                        label.as_str().into(),
+                        (now + HANDOFF_TTL.as_millis() as i64).into(),
+                    ],
+                )
+                .await?;
+            let mut resp = redirect(&format!(
+                "{}://signin?code={code}",
+                mobile_scheme(app.spec.name)
+            ));
+            resp.headers_mut().append(header::SET_COOKIE, clear_login);
+            return Ok(resp);
+        }
+        let (token, _) = open_session(&app, actor, label).await?;
         let mut resp = redirect(app.spec.routes.first().copied().unwrap_or("/"));
         resp.headers_mut().append(
             header::SET_COOKIE,
             session_cookie("nari_session", &token, app.secure_cookies),
         );
+        resp.headers_mut().append(header::SET_COOKIE, clear_login);
+        Ok(resp)
+    }
+    .await;
+    secure_headers(result.unwrap_or_else(|e| error_response(e, &rid)))
+}
+
+#[cfg(feature = "oidc")]
+const HANDOFF_TTL: Duration = Duration::from_secs(60);
+
+pub fn mobile_scheme(app: &str) -> String {
+    format!("nari-{}", app.to_ascii_lowercase().replace('_', "-"))
+}
+
+#[cfg(feature = "oidc")]
+async fn open_session(
+    app: &Shared,
+    actor: String,
+    label: String,
+) -> Result<(String, String), ApiError> {
+    let token = random_hex(32);
+    let csrf = random_hex(32);
+    {
+        let mut auth = app.auth.lock().expect("auth lock");
+        let now = Instant::now();
+        auth.sessions.retain(|_, s| s.expires > now);
+        if auth.sessions.len() >= MAX_SESSIONS {
+            return Err(ApiError::new(
+                503,
+                "UNAVAILABLE",
+                "too many active sessions; retry later",
+            ));
+        }
+    }
+    let now = now_ms();
+    let expires = now + SESSION_TTL.as_millis() as i64;
+    app.db
+        .execute(
+            "DELETE FROM \"_nari_sessions\" WHERE \"expires_ms\" <= $1",
+            &[now.into()],
+        )
+        .await?;
+    app.db
+        .execute(
+            "INSERT INTO \"_nari_sessions\" (\"token_sha256\", \"actor\", \"label\", \"csrf\", \"expires_ms\") VALUES ($1, $2, $3, $4, $5)",
+            &[
+                sha256_hex(token.as_bytes()).into(),
+                actor.as_str().into(),
+                label.as_str().into(),
+                csrf.as_str().into(),
+                expires.into(),
+            ],
+        )
+        .await?;
+    app.auth.lock().expect("auth lock").sessions.insert(
+        token.clone(),
+        Session {
+            actor: Some((label, actor)),
+            csrf: csrf.clone(),
+            controller: false,
+            expires: Instant::now() + SESSION_TTL,
+        },
+    );
+    Ok((token, csrf))
+}
+
+#[cfg(feature = "oidc")]
+async fn mobile_session_route(
+    State(app): State<Arc<Shared>>,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    let rid = new_uuid();
+    let bytes = drain(body, 1024).await;
+    let result: Result<Response, ApiError> = async {
+        app.guard(&headers, true)?;
+        client_contract(app.spec, &headers)?;
+        let map = parse_json(bytes, &headers)?;
+        let text = |k: &str| map.get(k).and_then(Value::as_str).unwrap_or_default();
+        let refused = || {
+            ApiError::new(
+                401,
+                "UNAUTHENTICATED",
+                "sign-in code is invalid, used or expired",
+            )
+        };
+        let code_hash = sha256_hex(text("code").as_bytes());
+        let rows = app
+            .db
+            .fetch_all(
+                "SELECT \"challenge\", \"actor\", \"label\" FROM \"_nari_handoffs\" WHERE \"code_sha256\" = $1 AND \"expires_ms\" > $2",
+                &[code_hash.as_str().into(), now_ms().into()],
+                &[
+                    ("challenge", Col::Text),
+                    ("actor", Col::Text),
+                    ("label", Col::Text),
+                ],
+            )
+            .await?;
+        let row = rows.into_iter().next().ok_or_else(refused)?;
+        let removed = app
+            .db
+            .execute(
+                "DELETE FROM \"_nari_handoffs\" WHERE \"code_sha256\" = $1",
+                &[code_hash.as_str().into()],
+            )
+            .await?;
+        let field = |k: &str| row[k].as_str().unwrap_or_default().to_string();
+        if removed != 1 || !same(&sha256_hex(text("verifier").as_bytes()), &field("challenge")) {
+            return Err(refused());
+        }
+        let (label, actor) = (field("label"), field("actor"));
+        let (token, csrf) = open_session(&app, actor.clone(), label.clone()).await?;
+        let mut resp = json_response(
+            200,
+            json!({ "data": { "user": { "id": actor, "label": label, "csrf": csrf } }, "request_id": rid }),
+        );
         resp.headers_mut().append(
             header::SET_COOKIE,
-            cookie_header(
-                "nari_login",
-                "",
-                "SameSite=Lax; Path=/_nari/callback; Max-Age=0",
-                app.secure_cookies,
-            ),
+            session_cookie("nari_session", &token, app.secure_cookies),
         );
         Ok(resp)
     }
@@ -2226,6 +2377,8 @@ async fn health_route(State(app): State<Arc<Shared>>, headers: HeaderMap) -> Res
             "instance": app.instance,
             "pid": std::process::id(),
             "owner_sha256": app.owner_hash,
+            "contract_version": app.spec.contract_version,
+            "min_client_version": app.spec.min_client_version,
             "source_sha256": app.spec.source_sha256,
             "runtime": RUNTIME_INTERFACE,
         }),
@@ -2449,6 +2602,7 @@ mod oidc {
     struct Pending {
         verifier: String,
         nonce: String,
+        handoff: Option<String>,
         expires: Instant,
     }
 
@@ -2511,7 +2665,7 @@ mod oidc {
             })
         }
 
-        pub fn begin(&self) -> Result<(String, String), ApiError> {
+        pub fn begin(&self, handoff: Option<String>) -> Result<(String, String), ApiError> {
             let (challenge, verifier) = PkceCodeChallenge::new_random_sha256();
             let client = self.client.lock().expect("oidc lock").clone();
             let (url, state, nonce) = client
@@ -2538,13 +2692,18 @@ mod oidc {
                 Pending {
                     verifier: verifier.secret().clone(),
                     nonce: nonce.secret().clone(),
+                    handoff,
                     expires: now + LOGIN_TTL,
                 },
             );
             Ok((url.to_string(), state.secret().clone()))
         }
 
-        pub async fn finish(&self, state: &str, code: &str) -> Result<(String, String), ApiError> {
+        pub async fn finish(
+            &self,
+            state: &str,
+            code: &str,
+        ) -> Result<(String, String, Option<String>), ApiError> {
             let p = self
                 .pending
                 .lock()
@@ -2606,7 +2765,7 @@ mod oidc {
                 .email()
                 .map(|e| e.as_str().to_string())
                 .unwrap_or_else(|| subject.clone());
-            Ok((subject, label))
+            Ok((subject, label, p.handoff))
         }
     }
 }
@@ -2896,6 +3055,14 @@ fn workflows_ddl(d: Dialect) -> [String; 2] {
     ]
 }
 
+fn handoffs_ddl(d: Dialect) -> String {
+    format!(
+        "CREATE TABLE IF NOT EXISTS \"_nari_handoffs\" (\"code_sha256\" TEXT PRIMARY KEY NOT NULL, \"challenge\" TEXT NOT NULL, \"actor\" TEXT NOT NULL, \"label\" TEXT NOT NULL, \"expires_ms\" {} NOT NULL){}",
+        int_type(d),
+        strict(d)
+    )
+}
+
 fn sessions_ddl(d: Dialect) -> String {
     format!(
         "CREATE TABLE IF NOT EXISTS \"_nari_sessions\" (\"token_sha256\" TEXT PRIMARY KEY NOT NULL, \"actor\" TEXT NOT NULL, \"label\" TEXT NOT NULL, \"csrf\" TEXT NOT NULL, \"expires_ms\" {} NOT NULL){}",
@@ -2946,6 +3113,7 @@ pub async fn open_database(spec: &AppSpec, target: &DbTarget) -> Result<Pool, Op
         tx.execute(&format!("CREATE TABLE \"_nari_meta\" (\"key\" TEXT PRIMARY KEY NOT NULL, \"value\" TEXT NOT NULL){strict}"), &[])
             .await?;
         tx.execute(&sessions_ddl(d), &[]).await?;
+        tx.execute(&handoffs_ddl(d), &[]).await?;
         for stmt in workflows_ddl(d) {
             tx.execute(&stmt, &[]).await?;
         }
@@ -2967,6 +3135,7 @@ pub async fn open_database(spec: &AppSpec, target: &DbTarget) -> Result<Pool, Op
         return Ok(pool);
     }
     tx.execute(&sessions_ddl(d), &[]).await?;
+    tx.execute(&handoffs_ddl(d), &[]).await?;
     for stmt in workflows_ddl(d) {
         tx.execute(&stmt, &[]).await?;
     }
@@ -3246,7 +3415,8 @@ async fn serve(spec: &'static AppSpec) -> ExitCode {
     if !dev {
         router = router
             .route("/_nari/login", get(login_route))
-            .route("/_nari/callback", get(callback_route));
+            .route("/_nari/callback", get(callback_route))
+            .route("/_nari/mobile/session", post(mobile_session_route));
     }
     let router = router.with_state(shared.clone());
     tokio::spawn(run_workflows(shared.clone()));

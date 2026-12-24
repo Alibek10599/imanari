@@ -742,6 +742,12 @@ pub fn rust_main(c: &Compiled, fingerprint: &str) -> (String, Vec<Region>) {
             _ => e.line(1, "identity: rt::Identity::LocalDev,"),
         }
         e.line(1, &format!("source_sha256: {},", rs(&c.source_sha256)));
+        let (contract, oldest) = app
+            .mobile
+            .as_ref()
+            .map_or((0, 0), |m| (m.contract_version, m.min_client_version));
+        e.line(1, &format!("contract_version: {contract},"));
+        e.line(1, &format!("min_client_version: {oldest},"));
         e.line(1, &format!("semantic_sha256: {},", rs(&c.semantic_sha256)));
         e.line(1, &format!("schema_fingerprint: {},", rs(fingerprint)));
         e.line(
@@ -1017,6 +1023,7 @@ pub fn generate(c: &Compiled, package: &str) -> Generated {
         ir::canonical(&ir::web_config(&c.app, &c.source_sha256)) + "\n",
     );
     files.insert("web/api.d.ts".into(), typescript(&c.app, &c.source_sha256));
+    files.extend(crate::mobile::files(&c.app, &c.source_sha256));
     Generated {
         files,
         regions,

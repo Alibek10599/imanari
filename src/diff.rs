@@ -44,6 +44,9 @@ fn flatten(c: &Compiled) -> BTreeMap<String, (String, Json)> {
     for r in &app.remedies {
         put(&r.id, "remedy", ir::to_json(r));
     }
+    if let Some(m) = &app.mobile {
+        put(&m.id, "mobile", ir::to_json(m));
+    }
     for e in &app.entities {
         put(
             &e.id,
@@ -130,6 +133,7 @@ fn category(kind: &str, key: &str) -> Option<&'static str> {
         ("repair", _) => "repair authority",
         ("canary", _) => "release authority",
         ("remedy", _) => "recovery authority",
+        ("mobile", _) => "client compatibility",
         _ => return None,
     })
 }

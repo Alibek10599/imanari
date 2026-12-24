@@ -52,6 +52,9 @@ pub fn policy_hash(c: &Compiled) -> String {
     if !c.app.remedies.is_empty() {
         policy["remedies"] = ir::to_json(&c.app.remedies);
     }
+    if let Some(mobile) = &c.app.mobile {
+        policy["mobile"] = ir::to_json(mobile);
+    }
     ir::sha256_hex(ir::canonical_compact(&policy).as_bytes())
 }
 

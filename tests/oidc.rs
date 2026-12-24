@@ -478,6 +478,20 @@ fn oidc_sign_in_verifies_tokens_and_scopes_data_per_subject() {
         http::request(port, "GET", &callback, &[("Cookie", &state)], b"", TIMEOUT).unwrap();
     assert_eq!(replay.status, 401, "a callback cannot be replayed");
 
+    let mobile = http::request(
+        port,
+        "GET",
+        &format!("/_nari/login?client_challenge={}", "a".repeat(64)),
+        &[],
+        b"",
+        TIMEOUT,
+    )
+    .unwrap();
+    assert_eq!(
+        mobile.status, 400,
+        "an app without mobile clients offers no sign-in handoff"
+    );
+
     idp.lock().unwrap().active = 1;
     let rotated = login(port, idp_port).expect("a rotated signing key is picked up");
     assert_eq!(rotated.actor, alice.actor);
@@ -521,4 +535,145 @@ fn oidc_sign_in_verifies_tokens_and_scopes_data_per_subject() {
             .unwrap()
             .contains("redirect_uri=https%3A%2F%2Ftasks.example.test%2F_nari%2Fcallback")
     );
+}
+
+fn handoff(app: u16, idp: u16, challenge: &str) -> http::Response {
+    let start = http::request(
+        app,
+        "GET",
+        &format!("/_nari/login?client_challenge={challenge}"),
+        &[],
+        b"",
+        TIMEOUT,
+    )
+    .unwrap();
+    assert_eq!(start.status, 302, "{:?}", start.json());
+    let state = cookie_of(&start, "nari_login")
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+    let authorize = path_of(start.header("location").unwrap(), idp);
+    let back = http::request(idp, "GET", &authorize, &[], b"", TIMEOUT).unwrap();
+    let callback = path_of(back.header("location").unwrap(), app);
+    http::request(app, "GET", &callback, &[("Cookie", &state)], b"", TIMEOUT).unwrap()
+}
+
+#[test]
+fn mobile_sign_in_hands_the_session_only_to_the_app_that_started_it() {
+    let dir = scratch("oidc-mobile");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let idp_port = listener.local_addr().unwrap().port();
+    let issuer = format!("http://127.0.0.1:{idp_port}");
+    let idp = Arc::new(Mutex::new(Idp {
+        issuer: issuer.clone(),
+        keys: vec![key(&dir, "k0")],
+        active: 0,
+        subject: "alice".into(),
+        tamper: Tamper::None,
+        codes: HashMap::new(),
+    }));
+    serve(idp.clone(), listener);
+
+    let src = FIXTURE
+        .replace("targets = [web];", "targets = [web, ios, android];")
+        .replace(
+            "    mode = local_dev;",
+            &format!("    mode = oidc;\n    issuer = \"{issuer}\";\n    client_id = \"{CLIENT_ID}\";"),
+        )
+        .replacen(
+            "  recovery backend_process {",
+            "  mobile clients {\n    contract_version = 1;\n    min_client_version = 1;\n  }\n\n  recovery backend_process {",
+            1,
+        );
+    let b = build("oidc-mobile", &src);
+    let port = free_port();
+    let public = format!("http://127.0.0.1:{port}");
+    let _app = start(
+        &b,
+        &dir.join("app.db"),
+        &[
+            ("NARI_PORT", &port.to_string()),
+            ("NARI_PUBLIC_URL", &public),
+        ],
+    )
+    .expect("app starts");
+
+    let verifier = imanari::random_hex(32);
+    let challenge = imanari_runtime::sha256_hex(verifier.as_bytes());
+    let exchange = |code: &str, verifier: &str| {
+        http::request(
+            port,
+            "POST",
+            "/_nari/mobile/session",
+            &[
+                ("Content-Type", "application/json"),
+                ("X-Nari-Contract", "1"),
+            ],
+            json!({ "code": code, "verifier": verifier })
+                .to_string()
+                .as_bytes(),
+            TIMEOUT,
+        )
+        .unwrap()
+    };
+    let code_of = |r: &http::Response| {
+        assert_eq!(r.status, 302);
+        assert!(
+            cookie_of(r, "nari_session").is_none(),
+            "the browser that showed the sign-in page gets no session"
+        );
+        r.header("location")
+            .unwrap()
+            .strip_prefix("nari-fieldwork://signin?code=")
+            .expect("the redirect goes to the app's own scheme")
+            .to_string()
+    };
+
+    let short = http::request(
+        port,
+        "GET",
+        "/_nari/login?client_challenge=abc",
+        &[],
+        b"",
+        TIMEOUT,
+    )
+    .unwrap();
+    assert_eq!(short.status, 400);
+
+    let stolen = code_of(&handoff(port, idp_port, &challenge));
+    let wrong = exchange(&stolen, &imanari::random_hex(32));
+    assert_eq!(
+        wrong.status, 401,
+        "a code is useless without the verifier of the app that started the sign-in"
+    );
+    assert_eq!(
+        exchange(&stolen, &verifier).status,
+        401,
+        "a failed exchange spends the code"
+    );
+
+    let code = code_of(&handoff(port, idp_port, &challenge));
+    let done = exchange(&code, &verifier);
+    assert_eq!(done.status, 200, "{:?}", done.json());
+    let cookie = cookie_of(&done, "nari_session")
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+    let user = done.json()["data"]["user"].clone();
+    assert_eq!(user["id"], imanari_runtime::oidc_actor(&issuer, "alice"));
+    let session = Session {
+        cookie,
+        csrf: user["csrf"].as_str().unwrap().to_string(),
+        actor: user["id"].as_str().unwrap().to_string(),
+    };
+    let r = call(port, Some(&session), "list_tasks", &json!({}), None).unwrap();
+    assert_eq!(r.status, 200, "{:?}", r.json());
+    assert_eq!(exchange(&code, &verifier).status, 401, "a code works once");
+
+    let web = login(port, idp_port).expect("browser sign-in still works");
+    assert_eq!(web.actor, session.actor);
 }
