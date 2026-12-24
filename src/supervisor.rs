@@ -253,6 +253,76 @@ impl Control {
         self.export(&j)
     }
 
+    pub async fn set_intervention(&self, id: &str, intervention: &Json) -> Result<(), String> {
+        let rec: Option<String> = sqlx::query_scalar("SELECT record FROM incidents WHERE id = ?1")
+            .bind(id)
+            .fetch_optional(&self.db)
+            .await
+            .map_err(|e| e.to_string())?;
+        let Some(rec) = rec else { return Ok(()) };
+        let mut j: Json = serde_json::from_str(&rec).unwrap_or(Json::Null);
+        j["intervention"] = intervention.clone();
+        sqlx::query("UPDATE incidents SET record = ?1 WHERE id = ?2")
+            .bind(ir::canonical_compact(&j))
+            .bind(id)
+            .execute(&self.db)
+            .await
+            .map_err(|e| e.to_string())?;
+        self.export(&j)
+    }
+
+    pub async fn evidence(
+        &self,
+        signature: &str,
+        compat: &str,
+    ) -> Result<Vec<(String, String, String)>, String> {
+        let rows: Vec<String> = sqlx::query_scalar(
+            "SELECT record FROM (SELECT record, created_ms, id FROM incidents WHERE signature = ?1 ORDER BY created_ms DESC, id DESC LIMIT 200) ORDER BY created_ms, id",
+        )
+        .bind(signature)
+        .fetch_all(&self.db)
+        .await
+        .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for rec in rows
+            .iter()
+            .filter_map(|r| serde_json::from_str::<Json>(r).ok())
+            .filter(|r| r["versions"]["compat_sha256"] == compat)
+        {
+            let id = rec["incident_id"].as_str().unwrap_or_default().to_string();
+            let step = &rec["intervention"];
+            if let Some(name) = step["failed_remedy"]["name"].as_str() {
+                out.push((format!("remedy:{name}"), "remedy_failed".into(), id.clone()));
+            }
+            let key = match (step["kind"].as_str(), step["name"].as_str()) {
+                (Some("remedy"), Some(name)) => format!("remedy:{name}"),
+                (Some("restart"), _) => "restart".into(),
+                _ => continue,
+            };
+            let outcome = rec["outcome"].as_str().unwrap_or_default().to_string();
+            out.push((key, outcome, id));
+        }
+        Ok(out)
+    }
+
+    pub async fn remedy_uses(&self, name: &str, window_seconds: u32) -> Result<usize, String> {
+        let rows: Vec<String> =
+            sqlx::query_scalar("SELECT record FROM incidents WHERE created_ms > ?1")
+                .bind(now_ms() - i64::from(window_seconds) * 1000)
+                .fetch_all(&self.db)
+                .await
+                .map_err(|e| e.to_string())?;
+        Ok(rows
+            .iter()
+            .filter_map(|r| serde_json::from_str::<Json>(r).ok())
+            .filter(|r| {
+                let step = &r["intervention"];
+                (step["kind"] == "remedy" && step["name"] == name)
+                    || step["failed_remedy"]["name"] == name
+            })
+            .count())
+    }
+
     pub fn export(&self, record: &Json) -> Result<(), String> {
         let dir = self.dir.join("incidents");
         artifacts::ensure_real_dir(&dir)?;
@@ -329,6 +399,7 @@ pub fn incident(
             "compiler": format!("nari {}", ir::COMPILER_VERSION),
             "policy_sha256": pipeline::policy_hash(c),
             "dependency_lock_sha256": pipeline::lock_hash(),
+            "compat_sha256": crate::repair::compat_key(c),
         },
         "observed": observed,
         "hypotheses": [],
@@ -341,6 +412,73 @@ pub fn incident(
         "supersedes": null,
         "revoked_by": null,
     })
+}
+
+pub fn failure_class(exit: &str) -> &'static str {
+    if exit == "readiness_timeout" {
+        "readiness_timeout"
+    } else if exit.starts_with("signal") {
+        "signal"
+    } else {
+        "exit"
+    }
+}
+
+pub fn select(
+    remedies: &[&ir::Remedy],
+    evidence: &[(String, String, String)],
+    spent: &[&str],
+) -> Vec<Json> {
+    let mut candidates: Vec<(u8, Json)> = std::iter::once(("restart".to_string(), None))
+        .chain(
+            remedies
+                .iter()
+                .map(|r| (format!("remedy:{}", r.name), Some(r.name.as_str()))),
+        )
+        .map(|(key, remedy)| {
+            let last = evidence.iter().rev().find(|(k, _, _)| *k == key);
+            let (rank, basis) = match last {
+                Some((_, outcome, _)) if outcome.starts_with("recovered_by_") => {
+                    (0, "validated precedent for this failure signature")
+                }
+                None => (1, "untried for this failure signature"),
+                Some(_) => (2, "did not resolve this failure signature before"),
+            };
+            let excluded = remedy
+                .filter(|name| spent.contains(name))
+                .map(|_| "use budget exhausted for its window");
+            (
+                rank,
+                json!({
+                    "intervention": key,
+                    "basis": basis,
+                    "precedent": last.map(|(_, outcome, id)| json!({ "incident_id": id, "outcome": outcome })),
+                    "excluded": excluded,
+                }),
+            )
+        })
+        .collect();
+    candidates.sort_by_key(|(rank, c)| (!c["excluded"].is_null(), *rank));
+    candidates.into_iter().map(|(_, c)| c).collect()
+}
+
+async fn run_remedy(binary: &Path, cwd: &Path, name: &str, key: &str, wait: Duration) -> Json {
+    let run = Command::new(binary)
+        .current_dir(cwd)
+        .env("NARI_REMEDY", name)
+        .env("NARI_REMEDY_KEY", key)
+        .stdin(Stdio::null())
+        .stderr(Stdio::inherit())
+        .kill_on_drop(true)
+        .output();
+    let answer = match tokio::time::timeout(wait, run).await {
+        Ok(Ok(out)) => String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .find_map(|l| l.strip_prefix("NARI_REMEDY "))
+            .and_then(|l| serde_json::from_str::<Json>(l).ok()),
+        _ => None,
+    };
+    answer.unwrap_or_else(|| json!({ "name": name, "status": "no_answer", "ok": false }))
 }
 
 pub struct Lock {
@@ -605,7 +743,9 @@ pub async fn run_dev(
         .unwrap_or_default();
     let signal = shutdown_signal();
     tokio::pin!(signal);
-    let mut pending_incident: Option<String> = None;
+    let mut pending_incident: Option<(String, bool, u64)> = None;
+    let mut recovered: Option<(String, String, u64)> = None;
+    let mut last_signature = String::new();
     loop {
         let token = crate::random_hex(32);
         ctl.transition(
@@ -629,8 +769,14 @@ pub async fn run_dev(
                     Some((&token, pid, port, &instance, &binary_sha)),
                 )
                 .await?;
-                if let Some(id) = pending_incident.take() {
-                    ctl.set_outcome(&id, "recovered_by_restart").await?;
+                if let Some((id, by_remedy, verify_ms)) = pending_incident.take() {
+                    let outcome = if by_remedy {
+                        "recovered_by_remedy"
+                    } else {
+                        "recovered_by_restart"
+                    };
+                    ctl.set_outcome(&id, outcome).await?;
+                    recovered = Some((id, last_signature.clone(), verify_ms));
                 }
                 emit(
                     "ready",
@@ -709,6 +855,13 @@ pub async fn run_dev(
                 &desc
             }
         );
+        if let Some((id, earlier, verify_ms)) = recovered.take()
+            && earlier == signature
+            && uptime < verify_ms
+        {
+            ctl.set_outcome(&id, "recurred").await?;
+        }
+        last_signature = signature.clone();
         if used >= i64::from(policy.max_restarts) {
             let rec = incident(
                 c,
@@ -733,16 +886,52 @@ pub async fn run_dev(
             return Ok(DevExit::NeedsAttention(msg));
         }
         let backoff = policy.backoff_ms.get(used as usize).copied().unwrap_or(0);
+        let class = failure_class(&desc);
+        let eligible: Vec<&ir::Remedy> = c
+            .app
+            .remedies
+            .iter()
+            .filter(|r| r.on.iter().any(|on| on == class))
+            .collect();
+        let mut intervention =
+            json!({ "kind": "restart", "attempt": used + 1, "backoff_ms": backoff });
+        let mut chosen = None;
+        if !eligible.is_empty() {
+            let evidence = ctl
+                .evidence(&signature, &crate::repair::compat_key(c))
+                .await?;
+            let mut spent = Vec::new();
+            for r in &eligible {
+                if ctl.remedy_uses(&r.name, r.window_seconds).await? >= r.max_uses as usize {
+                    spent.push(r.name.as_str());
+                }
+            }
+            let candidates = select(&eligible, &evidence, &spent);
+            chosen = candidates
+                .first()
+                .and_then(|first| first["intervention"].as_str())
+                .and_then(|key| key.strip_prefix("remedy:"))
+                .and_then(|name| eligible.iter().find(|r| r.name == name).copied());
+            intervention["selection"] = json!(candidates);
+        }
+        if let Some(r) = chosen {
+            intervention["kind"] = json!("remedy");
+            intervention["name"] = json!(r.name);
+            intervention["adapter"] = json!(r.adapter);
+            intervention["operation"] = json!(r.operation);
+            intervention["compensation"] = json!(r.compensation);
+            intervention["verify_seconds"] = json!(r.verify_seconds);
+        }
         let rec = incident(
             c,
             "process_exit",
             &signature,
             json!({ "exit": desc, "uptime_ms": uptime, "restarts_in_window": used }),
-            json!({ "kind": "restart", "attempt": used + 1, "backoff_ms": backoff }),
+            intervention.clone(),
             "restart_scheduled",
         );
         ctl.record_incident(&rec, true).await?;
-        pending_incident = rec["incident_id"].as_str().map(String::from);
+        let incident_id = rec["incident_id"].as_str().unwrap_or_default().to_string();
         ctl.transition(
             State::Backoff,
             &format!(
@@ -755,8 +944,48 @@ pub async fn run_dev(
         .await?;
         emit(
             "restart",
-            json!({ "state": "Backoff", "exit": desc, "attempt": used + 1, "max_restarts": policy.max_restarts, "backoff_ms": backoff, "incident_id": rec["incident_id"] }),
+            json!({ "state": "Backoff", "exit": desc, "attempt": used + 1, "max_restarts": policy.max_restarts, "backoff_ms": backoff, "incident_id": incident_id }),
         );
+        let mut verify_ms = u64::from(policy.window_seconds) * 1000;
+        let mut by_remedy = false;
+        if let Some(r) = chosen {
+            let wait = c
+                .app
+                .adapter(&r.adapter)
+                .map_or(5000, |a| a.timeout_ms)
+                .saturating_add(5000);
+            let call = run_remedy(
+                &o.binary,
+                &p.dir,
+                &r.name,
+                &incident_id,
+                Duration::from_millis(wait),
+            )
+            .await;
+            by_remedy = call["ok"] == true;
+            if by_remedy {
+                verify_ms = u64::from(r.verify_seconds) * 1000;
+                intervention["call"] = json!({ "status": call["status"] });
+            } else {
+                intervention["kind"] = json!("restart");
+                for key in [
+                    "name",
+                    "adapter",
+                    "operation",
+                    "compensation",
+                    "verify_seconds",
+                ] {
+                    intervention.as_object_mut().map(|m| m.remove(key));
+                }
+                intervention["failed_remedy"] = json!({ "name": r.name, "status": call["status"] });
+            }
+            ctl.set_intervention(&incident_id, &intervention).await?;
+            emit(
+                "remedy",
+                json!({ "name": r.name, "status": call["status"], "ok": by_remedy, "incident_id": incident_id }),
+            );
+        }
+        pending_incident = Some((incident_id, by_remedy, verify_ms));
         tokio::select! {
             _ = tokio::time::sleep(Duration::from_millis(u64::from(backoff))) => {}
             _ = &mut signal => {
@@ -811,4 +1040,76 @@ pub async fn status(p: &Project, c: Option<&Compiled>) -> Result<Json, String> {
             "incident_id": i["incident_id"], "kind": i["kind"], "failure_signature": i["failure_signature"], "outcome": i["outcome"],
         })).collect::<Vec<_>>(),
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn remedy(name: &str) -> ir::Remedy {
+        ir::Remedy {
+            id: format!("app/remedy/{name}"),
+            name: name.into(),
+            on: vec!["exit".into()],
+            adapter: "ops".into(),
+            operation: "fix".into(),
+            max_uses: 1,
+            window_seconds: 60,
+            verify_seconds: 5,
+            compensation: "none".into(),
+        }
+    }
+
+    fn order(evidence: &[(&str, &str)], spent: &[&str]) -> Vec<String> {
+        let (a, b) = (remedy("a"), remedy("b"));
+        let evidence: Vec<(String, String, String)> = evidence
+            .iter()
+            .enumerate()
+            .map(|(i, (k, o))| (k.to_string(), o.to_string(), format!("inc-{i}")))
+            .collect();
+        select(&[&a, &b], &evidence, spent)
+            .iter()
+            .filter(|c| c["excluded"].is_null())
+            .map(|c| c["intervention"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn interventions_rank_validated_then_untried_then_failed() {
+        assert_eq!(order(&[], &[]), ["restart", "remedy:a", "remedy:b"]);
+        assert_eq!(
+            order(&[("restart", "restart_scheduled")], &[]),
+            ["remedy:a", "remedy:b", "restart"]
+        );
+        assert_eq!(
+            order(
+                &[
+                    ("restart", "recurred"),
+                    ("remedy:a", "remedy_failed"),
+                    ("remedy:b", "recovered_by_remedy")
+                ],
+                &[]
+            ),
+            ["remedy:b", "restart", "remedy:a"]
+        );
+        assert_eq!(
+            order(
+                &[
+                    ("remedy:b", "recovered_by_remedy"),
+                    ("remedy:b", "recurred")
+                ],
+                &[]
+            ),
+            ["restart", "remedy:a", "remedy:b"],
+            "the latest outcome counts"
+        );
+        assert_eq!(
+            order(&[("remedy:b", "recovered_by_remedy")], &["b"]),
+            ["restart", "remedy:a"],
+            "a success never lifts the use budget"
+        );
+        assert_eq!(failure_class("signal:6"), "signal");
+        assert_eq!(failure_class("code:101"), "exit");
+        assert_eq!(failure_class("readiness_timeout"), "readiness_timeout");
+    }
 }

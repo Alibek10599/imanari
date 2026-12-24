@@ -49,6 +49,9 @@ pub fn policy_hash(c: &Compiled) -> String {
     if let Some(canary) = &c.app.canary {
         policy["canary"] = ir::to_json(canary);
     }
+    if !c.app.remedies.is_empty() {
+        policy["remedies"] = ir::to_json(&c.app.remedies);
+    }
     ir::sha256_hex(ir::canonical_compact(&policy).as_bytes())
 }
 

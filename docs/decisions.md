@@ -209,3 +209,33 @@ The choices that matter:
 `nari release` blocks for the window, which is why it is capped at an hour. If the command is killed during the window, the proxy keeps splitting. The plan's observed state records the leftover canary, and the next release routes everything to the active color before it replaces the leftover. Latency is compared by histogram bucket, so small differences inside one bucket are invisible and a ratio below 250 can fail on adjacent buckets. Workflow outcomes are not compared, because both colors work the same queue.
 
 Acceptance impact: none for 0.1. Apps without a `canary` block keep their hashes, graph and blue-green releases. `tests/deploy.rs` runs a canary against a real Docker engine three times: without traffic (rejected for missing evidence), with traffic on both colors (promoted, baseline retired), and with a version whose rule refuses every request (rejected on the rejection share while the baseline keeps serving). The verdict has unit tests.
+
+## D27 Remedies: declared calls to outside systems, chosen by what resolved the failure before
+
+Roadmap item 4 continues with external operational repair and evidence-based recovery selection. Until now the supervisor had one answer to a crashed backend, a restart, and spec §9 warns never to assume a restart repairs a deterministic failure. Some failures sit outside the app: a poisoned message, a stuck lock, a full cache in a service the app only talks to. The spec asks that such a system be controlled through a declared adapter, limited to the controls it really has, and that each intervention states its preconditions, authority, expected effects, verification and compensation.
+
+The choices that matter:
+
+- **A remedy is a declared adapter call.** `remedy NAME { on; adapter; operation; max_uses; window_seconds; verify_seconds; compensation; }`. It reuses D25 adapters, so the destination is fixed in source, the secret is a name, the call carries an idempotency key (`nari-remedy-<incident>`) and is listed with the app's egress. The operation must have no inputs, because a crash has no event to fill them from. `on` lists the failure classes it applies to (`exit`, `signal`, `readiness_timeout`). `compensation = none` must be written out: the supervisor cannot undo the call, and the declaration says so.
+- **The supervisor never grows an HTTP client.** The app binary runs the call in a one-shot mode (`NARI_REMEDY=<name>`), with the same URL checks, no-redirect client and secret handling as workflow steps, and prints the status. `NARI_EGRESS=off` holds it. A remedy is followed by a restart and counts as one restart in the recovery budget, so it cannot extend that budget.
+- **Selection is by recorded outcome for the exact signature.** For a failure signature, the candidates are the restart and every remedy whose `on` matches. An intervention whose latest outcome for this signature was a recovery ranks first, an untried one next, and one that did not resolve it last. Only incidents recorded by a compatible compiler, dependency lock, runtime and schema count. The incident stores the whole ranking with the precedent behind each choice.
+- **A recovery must hold.** An incident is `recovered_by_restart` or `recovered_by_remedy` when the backend is ready again. If the same failure returns within `verify_seconds` (for a restart, within the recovery window), the earlier incident becomes `recurred` and stops counting as a precedent. A restart that only buys a few seconds therefore loses to an untried remedy next time.
+- **Success never widens authority.** `max_uses` per `window_seconds` is a hard limit on each remedy. A remedy with a validated precedent that has spent its uses is listed as excluded, and the supervisor falls back to the restart. A failed call is recorded and falls back to a plain restart in the same incident.
+
+Remedies run only under the local supervisor. A Docker deployment restarts containers through the engine's restart policy and does not call them. Remedies are part of the policy hash, a recovery-authority change in `nari diff`, and protected from repair patches.
+
+Acceptance impact: none for 0.1. Apps without remedies record the same incidents as before, plus `versions.compat_sha256`. `tests/recovery.rs` crashes a backend that stays broken until a mock ops service is called: the first restart fails, the remedy is tried and holds, it leads the ranking on the next crash with that incident as its precedent, and after two uses it is excluded and the restart budget runs out. Ranking has unit tests.
+
+## D28 Automatic repair release: one validated one-action fix per failure signature
+
+Roadmap item 4 ends with narrowly scoped automatic repair releases. Until now a validated candidate was only ever applied by an operator running `nari apply-repair`, and `automatic_release = true` was rejected.
+
+`automatic_release = true` is now accepted when the policy allows at least one attempt and lists at least one editable action. With it, `nari repair` applies a candidate itself right after validating it, through the same `apply` path an operator uses: stored candidate hash, unchanged source, unchanged protected tests, static scope check, and the protected suite in the sandbox once more. The scope stays what the repair policy already allows, `set` bindings of listed actions, and is narrowed further:
+
+- **One action.** A candidate that touches more than one action is validated and left for an operator.
+- **Once per failure signature.** If a fix for this signature was already released automatically and the failure is back, the first fix evidently did not hold. The new candidate is validated and waits for an operator (`AUTOMATIC_RELEASE_SPENT`). Compatibility does not matter here; the limit never resets on its own.
+- **Recorded authority.** The `Applied` transition stores `authority: policy` or `operator`, and the incident ends `repaired_by_automatic_release` or `repaired_by_local_apply`.
+
+"Release" means the project source now holds the fix. It does not deploy: a deployment is still a reviewed `nari plan` and a `nari release`, which a `canary` policy (D26) gates on evidence. Turning the flag on is a repair-authority change in `nari diff`, and a repair patch cannot change it. Isolation is still required, so off macOS nothing is released.
+
+Acceptance impact: none for 0.1; `automatic_release = false` behaves as before. `tests/repair.rs` releases the seeded fix automatically, then brings the bug back and checks that the second candidate is validated but not applied until an operator applies it.

@@ -52,6 +52,72 @@ fn seeded(name: &str) -> (std::path::PathBuf, String) {
     (p.dir, inc["incident_id"].as_str().unwrap().to_string())
 }
 
+fn fail_suite(dir: &Path) -> String {
+    let (code, report, _) = nari(dir, &[], &["test"]);
+    assert_eq!(code, 1, "{report}");
+    let (_, list, _) = nari(dir, &[], &["incidents"]);
+    list["incidents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["kind"] == "test_failure" && i["outcome"] == "open")
+        .unwrap_or_else(|| panic!("no open test failure in {list}"))["incident_id"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+#[test]
+#[cfg_attr(
+    not(target_os = "macos"),
+    ignore = "isolated repair needs the macOS Seatbelt sandbox"
+)]
+fn automatic_release_applies_one_validated_fix_per_failure_signature() {
+    fieldwork();
+    let auto = |src: &str| src.replace("automatic_release = false;", "automatic_release = true;");
+    let buggy = auto(&FIXTURE.replace(BUGGY_FROM, BUGGY_TO));
+    let (policy, _) = imanari::compile(&buggy, "fieldwork.nr").unwrap();
+    assert!(policy.app.repair.automatic_release);
+    let dir = write_project("repair-automatic", &buggy).dir;
+    let src_file = dir.join("fieldwork.nr");
+    let inc = fail_suite(&dir);
+
+    let (code, report, err) = nari(&dir, &[], &["repair", &inc, "--proposer", "fixture"]);
+    assert_eq!(code, 0, "{err}\n{report}");
+    assert_eq!(report["state"], "Validated");
+    assert_eq!(report["automatic_release"]["applied"], true, "{report}");
+    assert_eq!(report["automatic_release"]["result"]["authority"], "policy");
+    assert_eq!(std::fs::read_to_string(&src_file).unwrap(), auto(FIXTURE));
+    assert_eq!(nari(&dir, &[], &["test"]).0, 0, "the released fix passes");
+    let (_, i, _) = nari(&dir, &[], &["incidents", "--id", &inc]);
+    assert_eq!(
+        i["incidents"][0]["outcome"],
+        "repaired_by_automatic_release"
+    );
+
+    std::fs::write(&src_file, format!("{buggy}\n// the bug came back\n")).unwrap();
+    let again = fail_suite(&dir);
+    assert_ne!(again, inc);
+    let before = sha(&src_file);
+    let (code, report, err) = nari(&dir, &[], &["repair", &again, "--proposer", "fixture"]);
+    assert_eq!(code, 0, "{err}\n{report}");
+    assert_eq!(report["state"], "Validated");
+    assert_eq!(report["automatic_release"]["applied"], false);
+    assert_eq!(
+        report["automatic_release"]["result"]["code"],
+        "AUTOMATIC_RELEASE_SPENT"
+    );
+    assert_eq!(sha(&src_file), before, "a recurrence waits for an operator");
+    let candidate = report["proposal"]["candidate_hash"].as_str().unwrap();
+    let (code, applied, err) = nari(
+        &dir,
+        &[],
+        &["apply-repair", &again, "--candidate", candidate],
+    );
+    assert_eq!(code, 0, "{err}\n{applied}");
+    assert_eq!(applied["authority"], "operator");
+}
+
 fn sha(path: &Path) -> String {
     imanari::ir::sha256_hex(&std::fs::read(path).unwrap())
 }

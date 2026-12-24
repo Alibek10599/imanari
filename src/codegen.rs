@@ -811,6 +811,22 @@ pub fn rust_main(c: &Compiled, fingerprint: &str) -> (String, Vec<Region>) {
             );
         }
         e.line(1, "],");
+        e.line(1, "remedies: &[");
+        for r in &app.remedies {
+            if let Some(op) = app.adapter(&r.adapter).and_then(|a| a.operation(&r.operation)) {
+                e.line(
+                    2,
+                    &format!(
+                        "rt::RemedySpec {{ name: {}, adapter: {}, method: {}, path: {} }},",
+                        rs(&r.name),
+                        rs(&r.adapter),
+                        rs(&op.method.to_uppercase()),
+                        rs(&op.path)
+                    ),
+                );
+            }
+        }
+        e.line(1, "],");
         e.line(1, "workflows: &[");
         for (wi, w) in app.workflows.iter().enumerate() {
             e.line(

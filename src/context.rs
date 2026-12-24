@@ -49,7 +49,8 @@ fn node_ir(c: &Compiled, id: &str) -> Option<Json> {
         .or_else(|| app.screens.iter().find(|s| s.id == id).map(ir::to_json))
         .or_else(|| app.extensions.iter().find(|x| x.id == id).map(ir::to_json))
         .or_else(|| app.workflows.iter().find(|w| w.id == id).map(ir::to_json))
-        .or_else(|| app.adapters.iter().find(|a| a.id == id).map(ir::to_json));
+        .or_else(|| app.adapters.iter().find(|a| a.id == id).map(ir::to_json))
+        .or_else(|| app.remedies.iter().find(|r| r.id == id).map(ir::to_json));
     if found.is_some() {
         return found;
     }
@@ -416,7 +417,7 @@ pub fn extract(
                 && !included.iter().any(|i| n.id.starts_with(&format!("{i}/")))
                 && !n.id.starts_with(&format!("{target}/"))
         })
-        .filter(|n| matches!(n.kind.as_str(), "action" | "entity" | "screen" | "identity" | "recovery" | "repair" | "runtime" | "canary"))
+        .filter(|n| matches!(n.kind.as_str(), "action" | "entity" | "screen" | "identity" | "recovery" | "repair" | "runtime" | "canary" | "remedy"))
         .map(|n| json!({ "id": n.id, "kind": n.kind, "reason": "not a direct dependency, consumer, or applicable policy", "expand": format!("nari context {}", n.id) }))
         .collect();
     omitted.extend(omitted_optional);

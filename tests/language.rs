@@ -309,8 +309,17 @@ fn rejects_invalid_programs_with_useful_spans() {
             Some("\"0.0.0.0\""),
         ),
         (
-            mutate("automatic_release = false;", "automatic_release = true;"),
-            "E_UNSUPPORTED_FEATURE",
+            mutate("automatic_release = false;", "automatic_release = true;").replace(
+                "editable_actions = [complete_task];",
+                "editable_actions = [];",
+            ),
+            "E_VALUE",
+            Some("true"),
+        ),
+        (
+            mutate("automatic_release = false;", "automatic_release = true;")
+                .replace("max_attempts = 2;", "max_attempts = 0;"),
+            "E_VALUE",
             Some("true"),
         ),
         (
@@ -895,5 +904,93 @@ fn canary_policy_is_bounded_reviewed_and_outside_repair_scope() {
     let err = imanari::patch::check_scope(&base, &weak, &allowed).unwrap_err();
     assert_eq!(err.code, "PATCH_SCOPE_VIOLATION");
     let err = imanari::patch::check_scope(&base, &plain, &allowed).unwrap_err();
+    assert_eq!(err.code, "PATCH_SCOPE_VIOLATION");
+}
+
+fn with_remedy(remedy: &str) -> String {
+    mutate(
+        "  recovery backend_process {",
+        &format!(
+            "  adapter ops {{\n    base_url = \"https://ops.example.com\";\n    operation clear {{ method = post; path = \"/clear\"; }}\n    operation tag {{ method = post; path = \"/tag\"; input label {{ type = Text; }} }}\n  }}\n\n  remedy unblock {{ {remedy} }}\n\n  recovery backend_process {{"
+        ),
+    )
+}
+
+const REMEDY: &str = "on = [signal, exit]; adapter = ops; operation = clear; max_uses = 2; window_seconds = 600; verify_seconds = 30; compensation = none;";
+
+#[test]
+fn remedies_are_declared_bounded_and_outside_repair_scope() {
+    let (plain, _) = compile(FIXTURE, FILE).unwrap();
+    let (base, _) = compile(&with_remedy(REMEDY), FILE).unwrap();
+    let remedy = &base.app.remedies[0];
+    assert_eq!(remedy.on, ["exit", "signal"]);
+    assert_eq!(
+        (remedy.adapter.as_str(), remedy.operation.as_str()),
+        ("ops", "clear")
+    );
+    let edge = |role: &str, to: &str| {
+        base.graph
+            .edges
+            .iter()
+            .any(|e| e.from == "fieldwork/remedy/unblock" && e.role == role && e.to == to)
+    };
+    assert!(edge("sends", "fieldwork/adapter/ops/operation/clear"));
+    assert!(edge("recovers", "fieldwork/artifact/backend"));
+    assert_ne!(
+        imanari::pipeline::policy_hash(&plain),
+        imanari::pipeline::policy_hash(&base)
+    );
+    let formatted = format_source(&with_remedy(REMEDY), FILE).unwrap();
+    assert_eq!(format_source(&formatted, FILE).unwrap(), formatted);
+
+    for (bad, code) in [
+        (REMEDY.replace("[signal, exit]", "[oom]"), "E_VALUE"),
+        (REMEDY.replace("[signal, exit]", "[]"), "E_VALUE"),
+        (
+            REMEDY.replace("[signal, exit]", "[exit, exit]"),
+            "E_DUPLICATE",
+        ),
+        (
+            REMEDY.replace("adapter = ops", "adapter = pager"),
+            "E_UNRESOLVED",
+        ),
+        (
+            REMEDY.replace("operation = clear", "operation = wipe"),
+            "E_UNRESOLVED",
+        ),
+        (
+            REMEDY.replace("operation = clear", "operation = tag"),
+            "E_UNSUPPORTED_FEATURE",
+        ),
+        (REMEDY.replace("max_uses = 2", "max_uses = 11"), "E_RANGE"),
+        (
+            REMEDY.replace("verify_seconds = 30", "verify_seconds = 0"),
+            "E_RANGE",
+        ),
+        (
+            REMEDY.replace("compensation = none", "compensation = automatic"),
+            "E_UNSUPPORTED_FEATURE",
+        ),
+        (
+            REMEDY.replace("compensation = none;", ""),
+            "E_MISSING_PROPERTY",
+        ),
+    ] {
+        expect(&with_remedy(&bad), code, None);
+    }
+
+    let d = imanari::diff::diff(&plain, &base);
+    let added = d["changes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["node"] == "fieldwork/remedy/unblock")
+        .expect("the remedy is listed");
+    assert_eq!(added["category"], "recovery authority");
+
+    let wider = REMEDY.replace("max_uses = 2", "max_uses = 10");
+    let (wide, _) = compile(&with_remedy(&wider), FILE).unwrap();
+    let allowed = vec!["complete_task".to_string()];
+    let err = imanari::patch::check_scope(&base, &wide, &allowed).unwrap_err();
     assert_eq!(err.code, "PATCH_SCOPE_VIOLATION");
 }

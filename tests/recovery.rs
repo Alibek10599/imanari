@@ -344,3 +344,187 @@ fn supervisor_restart_reconciles_without_duplicate_workers() {
     recovered.signal("-TERM");
     assert_eq!(recovered.wait(15), Some(0));
 }
+
+const REMEDY: &str = r#"  adapter ops {
+    base_url = "https://ops.example.com";
+    secret = ops_token;
+    timeout_ms = 2000;
+
+    operation clear {
+      method = post;
+      path = "/v1/poison/clear";
+    }
+  }
+
+  remedy clear_poison {
+    on = [signal];
+    adapter = ops;
+    operation = clear;
+    max_uses = 2;
+    window_seconds = 600;
+    verify_seconds = 1;
+    compensation = none;
+  }
+
+  recovery backend_process {
+    target = backend;
+    max_restarts = 5;
+    window_seconds = 60;
+    backoff_ms = [100, 100, 100, 100, 100];"#;
+
+type Calls = std::sync::Arc<std::sync::Mutex<Vec<(String, Vec<String>)>>>;
+
+fn ops_mock(marker: std::path::PathBuf) -> (u16, Calls) {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let calls = Calls::default();
+    let seen = calls.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 4096];
+            while !raw.windows(4).any(|w| w == b"\r\n\r\n") {
+                match stream.read(&mut buf) {
+                    Ok(n) if n > 0 => raw.extend_from_slice(&buf[..n]),
+                    _ => break,
+                }
+            }
+            let text = String::from_utf8_lossy(&raw).to_lowercase();
+            let mut lines = text.lines();
+            let request = lines.next().unwrap_or_default().to_string();
+            let headers = lines.take_while(|l| !l.is_empty()).map(str::to_string);
+            seen.lock().unwrap().push((request, headers.collect()));
+            let _ = std::fs::remove_file(&marker);
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}");
+        }
+    });
+    (port, calls)
+}
+
+#[test]
+fn remedies_follow_a_failed_restart_and_lead_once_they_have_worked() {
+    fieldwork();
+    let start = FIXTURE.find("  recovery backend_process {").unwrap();
+    let end = FIXTURE.find("    after_exhaustion = stop;").unwrap();
+    let src = format!("{}{REMEDY}\n{}", &FIXTURE[..start], &FIXTURE[end..]);
+    let dir = write_project("recovery-remedy", &src).dir;
+    let marker = dir.join("poison");
+    std::fs::write(&marker, "x").unwrap();
+    let (ops, calls) = ops_mock(marker.clone());
+    let fault = format!("crash_while_file:{}", marker.display());
+    let url = format!("http://127.0.0.1:{ops}");
+    let mut dev = Dev::start(
+        &dir,
+        &[
+            ("NARI_PORT", "0"),
+            ("NARI_FAULT", &fault),
+            ("NARI_ADAPTER_OPS_URL", &url),
+            ("NARI_SECRET_OPS_TOKEN", "ops-secret-41c7"),
+        ],
+        &[],
+    );
+    let l = dev.expect("worker exited unexpectedly", 300);
+    assert!(l.contains("restart 1/5"), "{l}");
+    dev.expect("remedy clear_poison answered 200", 60);
+    dev.ready();
+    let incidents = || {
+        nari_json(&dir, &["incidents"]).1["incidents"]
+            .as_array()
+            .cloned()
+            .unwrap()
+    };
+    let list = incidents();
+    let (second, first) = (&list[0], &list[1]);
+    assert_eq!(first["intervention"]["kind"], "restart");
+    assert_eq!(first["outcome"], "restart_scheduled");
+    assert_eq!(
+        first["intervention"]["selection"][0]["intervention"],
+        "restart"
+    );
+    assert_eq!(second["failure_signature"], "backend:exit:signal:6");
+    assert_eq!(second["intervention"]["kind"], "remedy");
+    assert_eq!(second["intervention"]["name"], "clear_poison");
+    assert_eq!(second["intervention"]["compensation"], "none");
+    assert_eq!(second["intervention"]["call"]["status"], "200");
+    assert_eq!(second["outcome"], "recovered_by_remedy");
+    let ranked = &second["intervention"]["selection"];
+    assert_eq!(ranked[0]["intervention"], "remedy:clear_poison");
+    assert_eq!(ranked[0]["basis"], "untried for this failure signature");
+    assert_eq!(ranked[1]["intervention"], "restart");
+    assert_eq!(ranked[1]["precedent"]["incident_id"], first["incident_id"]);
+    {
+        let seen = calls.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert!(seen[0].0.starts_with("post /v1/poison/clear "), "{seen:?}");
+        let key = format!(
+            "idempotency-key: nari-remedy-{}",
+            second["incident_id"].as_str().unwrap()
+        );
+        assert!(seen[0].1.contains(&key), "{seen:?}");
+        assert!(
+            seen[0]
+                .1
+                .contains(&"authorization: bearer ops-secret-41c7".to_string())
+        );
+    }
+    assert!(
+        !nari_json(&dir, &["incidents"])
+            .1
+            .to_string()
+            .contains("ops-secret-41c7")
+    );
+
+    let crash = |dev: &Dev| {
+        std::thread::sleep(Duration::from_millis(1500));
+        std::fs::write(&marker, "x").unwrap();
+        let pid = nari_json(&dir, &["status"]).1["detail"]["pid"]
+            .as_i64()
+            .unwrap();
+        let ok = Command::new("kill")
+            .args(["-ABRT", &pid.to_string()])
+            .status()
+            .unwrap();
+        assert!(ok.success());
+        dev.expect("worker exited unexpectedly", 30)
+    };
+    crash(&dev);
+    dev.expect("remedy clear_poison answered 200", 60);
+    dev.ready();
+    let list = incidents();
+    let third = &list[0];
+    assert_eq!(third["outcome"], "recovered_by_remedy");
+    let lead = &third["intervention"]["selection"][0];
+    assert_eq!(lead["intervention"], "remedy:clear_poison");
+    assert_eq!(
+        lead["basis"],
+        "validated precedent for this failure signature"
+    );
+    assert_eq!(lead["precedent"]["incident_id"], second["incident_id"]);
+    assert_eq!(
+        list[1]["outcome"], "recovered_by_remedy",
+        "it held for verify_seconds"
+    );
+    assert_eq!(calls.lock().unwrap().len(), 2);
+
+    let l = crash(&dev);
+    assert!(l.contains("restart 4/5"), "{l}");
+    dev.expect("STOPPED (needs attention): restart budget exhausted", 60);
+    assert_eq!(dev.wait(10), Some(3));
+    assert_eq!(calls.lock().unwrap().len(), 2, "max_uses is a hard limit");
+    let list = incidents();
+    let fourth = list
+        .iter()
+        .find(|i| i["intervention"]["attempt"] == 4)
+        .unwrap();
+    assert_eq!(fourth["intervention"]["kind"], "restart");
+    let excluded = fourth["intervention"]["selection"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["intervention"] == "remedy:clear_poison")
+        .unwrap();
+    assert_eq!(excluded["excluded"], "use budget exhausted for its window");
+}

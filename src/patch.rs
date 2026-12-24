@@ -167,6 +167,7 @@ pub fn check_scope(
             "recovery",
             "repair",
             "canary",
+            "remedies",
             "targets",
             "entities",
             "screens",

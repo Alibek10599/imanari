@@ -572,7 +572,7 @@ The generated page uses native browser controls. It shows loading, empty and err
 
 ## Policy blocks
 
-Every app has exactly one `identity`, `runtime`, `recovery` and `repair` block, and may have one `canary` block.
+Every app has exactly one `identity`, `runtime`, `recovery` and `repair` block. It may have one `canary` block and any number of `remedy` blocks.
 
 `identity` chooses how users sign in. `mode = local_dev` is for development on your own machine. `mode = oidc` with an `issuer` and a `client_id` signs users in through an OpenID Connect provider.
 
@@ -587,6 +587,22 @@ Every app has exactly one `identity`, `runtime`, `recovery` and `repair` block, 
 | `request_timeout_ms` | 100 to 30000 | How long one request may run |
 
 `recovery` is the restart budget for a crashed backend. `backoff_ms` needs one entry per allowed restart. [Crash recovery](#crash-recovery) shows it working.
+
+`remedy` is optional and may appear several times. It names a call to an outside system that the supervisor may try when the backend keeps failing:
+
+```
+remedy clear_poison {
+  on = [signal, exit];
+  adapter = ops;
+  operation = clear;
+  max_uses = 2;
+  window_seconds = 600;
+  verify_seconds = 30;
+  compensation = none;
+}
+```
+
+`on` lists the kinds of failure it applies to: `exit` (a non-zero exit code), `signal` (killed by a signal) and `readiness_timeout`. The operation belongs to an [adapter](#adapters) and takes no inputs. The remedy runs at most `max_uses` times per `window_seconds`. `verify_seconds` is how long the backend must stay up afterwards for the remedy to count as having worked. `compensation = none` states that the call cannot be undone. [Crash recovery](#crash-recovery) explains how one is chosen.
 
 `canary` is optional. With it, a release first sends a share of clients to the new version and only promotes it on evidence:
 
@@ -603,7 +619,7 @@ canary guarded {
 
 For `window_seconds`, `traffic_percent` of clients use the new version. It is promoted only if both versions served at least `min_requests` requests, the new one stayed healthy, its share of 5xx and of 4xx answers is at most that many percentage points above the old one's, and its p95 latency is within the ratio. Otherwise, including when too few requests arrived, everyone goes back to the old version and the new one is removed.
 
-`repair` limits what an automated fix may touch. `editable_actions` lists the actions whose `set` bindings a repair may change. `max_attempts = 0` with an empty list, as in the hello program, switches repair off. `automatic_release` must be `false`: a validated fix is only applied when you run `nari apply-repair`.
+`repair` limits what an automated fix may touch. `editable_actions` lists the actions whose `set` bindings a repair may change. `max_attempts = 0` with an empty list, as in the hello program, switches repair off. With `automatic_release = false`, a validated fix is only applied when you run `nari apply-repair`. With `true`, `nari repair` applies it itself, but only a fix that changes one action, and only once per kind of failure: if the same failure comes back, the next fix waits for you.
 
 ## Ownership
 
@@ -634,6 +650,8 @@ Reusing a key with different input is a mistake, and gets `409 IDEMPOTENCY_CONFL
 `nari dev` runs the backend as a child of a separate supervisor process. When the backend crashes, the supervisor waits for the next delay in `backoff_ms` and starts it again. Committed data is in the database, so it is still there after the restart.
 
 The budget is `max_restarts` within `window_seconds`. Once it is spent, the supervisor stops, records an incident and reports `StoppedNeedsAttention` instead of restarting forever. `nari status` shows the state, and `nari dev --acknowledge` clears it after you have looked at the cause.
+
+If the app declares remedies, the supervisor chooses between a plain restart and each remedy that applies to this kind of failure. It prefers whatever resolved the same failure before, then something it has not tried, and last something that did not help. A remedy is followed by a restart and uses one restart from the budget. `nari incidents` shows the ranking and the earlier incident behind each choice.
 
 You can inject a crash to watch this happen:
 

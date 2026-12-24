@@ -665,6 +665,17 @@ fn emit_event(json_mode: bool, event: &str, data: &Json) {
                 data["backoff_ms"],
                 data["incident_id"].as_str().unwrap_or_default()
             ),
+            "remedy" => format!(
+                "remedy {} answered {} (incident {}){}",
+                data["name"].as_str().unwrap_or_default(),
+                data["status"].as_str().unwrap_or_default(),
+                data["incident_id"].as_str().unwrap_or_default(),
+                if data["ok"] == true {
+                    ""
+                } else {
+                    "; falling back to a plain restart"
+                }
+            ),
             "state" => match data["state"].as_str() {
                 Some("StoppedNeedsAttention") => format!(
                     "STOPPED (needs attention): {}",
@@ -855,7 +866,19 @@ fn split_error(e: String) -> Failure {
 fn repair(p: &Project, id: &str, proposer: &str) -> CmdResult {
     let (src, c, _) = load(p)?;
     let o = repair_options(proposer)?;
-    let r = imanari::repair::run(p, &c, &src, id, &o).map_err(split_error)?;
+    let mut r = imanari::repair::run(p, &c, &src, id, &o).map_err(split_error)?;
+    let candidate = r.report["proposal"]["candidate_hash"]
+        .as_str()
+        .map(str::to_string);
+    let released = match candidate {
+        Some(hash) if r.state == "Validated" && c.app.repair.automatic_release => {
+            let a = imanari::repair::release_automatically(p, &c, &src, id, &hash, &o)
+                .map_err(split_error)?;
+            r.report["automatic_release"] = json!({ "applied": a.exit == 0, "result": a.report });
+            Some(a.exit == 0)
+        }
+        _ => None,
+    };
     let mut human = format!(
         "repair {} for {}: {} ({})",
         r.report["repair_id"].as_str().unwrap_or_default(),
@@ -882,7 +905,20 @@ fn repair(p: &Project, id: &str, proposer: &str) -> CmdResult {
     if let Some(iso) = r.report["isolation"]["reason"].as_str() {
         human.push_str(&format!("\n  isolation unavailable: {iso}"));
     }
-    if r.state == "Validated" {
+    if released == Some(true) {
+        human.push_str(&format!(
+            "\n  released automatically under the repair policy: {} now holds the candidate",
+            p.file_name
+        ));
+    } else if r.state == "Validated" {
+        if released == Some(false) {
+            human.push_str(&format!(
+                "\n  not released automatically: {}",
+                r.report["automatic_release"]["result"]["message"]
+                    .as_str()
+                    .unwrap_or_default()
+            ));
+        }
         human.push_str(&format!(
             "\n  running source untouched; apply explicitly with: nari apply-repair {id} --candidate {}",
             r.report["proposal"]["candidate_hash"].as_str().unwrap_or_default()
@@ -907,7 +943,16 @@ fn repair(p: &Project, id: &str, proposer: &str) -> CmdResult {
 fn apply_repair(p: &Project, id: &str, candidate: &str) -> CmdResult {
     let (src, c, _) = load(p)?;
     let o = repair_options("fixture")?;
-    let r = imanari::repair::apply(p, &c, &src, id, candidate, &o).map_err(split_error)?;
+    let r = imanari::repair::apply(
+        p,
+        &c,
+        &src,
+        id,
+        candidate,
+        imanari::repair::Authority::Operator,
+        &o,
+    )
+    .map_err(split_error)?;
     if r.exit == 0 {
         out(
             format!(

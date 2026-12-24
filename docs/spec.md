@@ -31,7 +31,7 @@ The reference application is Fieldwork: two users can create, list, and complete
 1. Production web: real identity adapter, PostgreSQL, migration compatibility, a single deployment adapter, telemetry and staged releases. Delivered in tool version 0.3 (D16–D21 in [decisions](decisions.md)).
 2. Mobile: generated SwiftUI and Kotlin Compose views, shared generated API contracts, native extension boundaries, compatibility with older clients, and explicit offline policies.
 3. Extended language: typed business expressions and trusted native extensions, then durable workflows and external adapters. Typed expressions and `require` rules (D22), pure-function extensions (D23), durable workflows over the app's own actions (D24) and outbound adapters called from workflow steps (D25) are implemented. Delivered in tool version 0.4.
-4. Adaptive operations: canary deployment, external operational repair, evidence-based recovery selection, and narrowly scoped automatic repair releases. Canary deployment is implemented (D26).
+4. Adaptive operations: canary deployment, external operational repair, evidence-based recovery selection, and narrowly scoped automatic repair releases. Canary deployment (D26), remedies through declared adapters chosen by recorded outcomes (D27) and automatic release of one-action repairs (D28) are implemented. Delivered in tool version 0.5.
 
 Do not implement all future releases before making 0.1 usable. Their requirements constrain interfaces; they do not justify speculative frameworks.
 
@@ -155,7 +155,9 @@ Generate loading, empty, error, and success states; prevent double submission wh
 
 `recovery` declares `target = backend`, `max_restarts`, `window_seconds`, `backoff_ms`, and `after_exhaustion = stop`. Bounds: restarts 0..10, window 1..3600 seconds, backoffs 0..60000 ms. Array length must equal max_restarts. Restart budgets are persisted and cannot reset merely by restarting the supervisor.
 
-`repair` declares `mode = isolated`, `max_attempts` (0..3), `editable_actions` (action symbols), and `automatic_release = false`. Only `set` bindings on listed actions are editable in the 0.1 repair demonstration. Policy itself, permissions, schemas, UI, runtime configuration, acceptance tests, and dependency files are protected. Normal developer changes remain possible through the normal checked build workflow.
+`repair` declares `mode = isolated`, `max_attempts` (0..3), `editable_actions` (action symbols), and `automatic_release`. `automatic_release = true` needs at least one attempt and one editable action, and lets `nari repair` apply a validated candidate that changes one action, once per failure signature ([D28](decisions.md)). Only `set` bindings on listed actions are editable in the 0.1 repair demonstration. Policy itself, permissions, schemas, UI, runtime configuration, acceptance tests, and dependency files are protected. Normal developer changes remain possible through the normal checked build workflow.
+
+`remedy NAME`, optional and repeatable, declares an operational intervention outside the app ([D27](decisions.md)): `on` (a non-empty array of `exit`, `signal`, `readiness_timeout`), `adapter` and `operation` (an adapter operation without inputs), `max_uses` (1..10) per `window_seconds` (1..86400), `verify_seconds` (1..3600) and `compensation = none`.
 
 `canary`, optional and at most one, declares how a release is promoted ([D26](decisions.md)): `traffic_percent` (1..50), `window_seconds` (5..3600), `min_requests` (1..1000000, per color within the window), `max_server_error_increase` and `max_rejection_increase` (0..100 percentage points over the baseline's share) and `max_latency_ratio_percent` (100..1000). Like `recovery` and `repair`, it is protected from repair patches.
 
@@ -226,6 +228,8 @@ The supervisor is a separate process from the application. It owns process lifec
 
 Persist states `Starting`, `Healthy`, `Backoff`, `StoppedNeedsAttention`, and `Stopped`. After supervisor restart reconcile the managed process identity before starting another; process IDs alone are insufficient because they are reused. Use an ownership token/lock and verified child endpoint or stop with an explicit reconciliation error. A process launch/readiness timeout counts as a failed restart. Mark readiness only after the database and schema compatibility checks pass.
 
+The supervisor ranks the restart and the declared remedies for a failure signature by their recorded outcomes: one that resolved this signature before goes first, an untried one next, one that did not resolve it last (D27).
+
 0.1 demonstrates crashes/restarts. Later adapters may support queue pausing, replica failover, bounded scaling, or rolling back an application release. Each must declare preconditions, authority, expected effects, verification, and whether compensation exists. Never assume restarting repairs a deterministic bug or that rollback restores externally changed data.
 
 ### Repair by changing code
@@ -287,7 +291,7 @@ All commands accept `--project PATH` and `--json`; default project is the curren
 | `nari diff --base PATH` | Compare two source snapshots by behavior and dependencies |
 | `nari status` | Read supervisor state and recent incident summary |
 | `nari incidents [--id ID]` | Read redacted records and evidence references |
-| `nari repair ID --proposer fixture` | Run isolated repair pipeline, never release |
+| `nari repair ID --proposer fixture` | Run isolated repair pipeline; release only under `automatic_release = true` (D28) |
 | `nari apply-repair ID --candidate HASH` | Explicitly apply validated local candidate after rechecks |
 | `nari bench` | Reproducible compiler/runtime/context benchmark report |
 | `nari plan [--production]` | Build the app image and write a reviewable, hash-named deployment plan |

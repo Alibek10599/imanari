@@ -849,12 +849,90 @@ pub fn run(
     Ok(outcome)
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub enum Authority {
+    Operator,
+    Policy,
+}
+
+const POLICY_EVIDENCE: &str = r#"{"authority":"policy"}"#;
+
+pub fn release_automatically(
+    p: &Project,
+    c: &Compiled,
+    src: &str,
+    incident_id: &str,
+    candidate_hash: &str,
+    o: &Options,
+) -> Result<Outcome, String> {
+    let refuse = |code: &str, msg: String| {
+        Ok(Outcome {
+            exit: 4,
+            state: "Validated".into(),
+            report: json!({ "code": code, "message": msg, "candidate_hash": candidate_hash }),
+        })
+    };
+    if !c.app.repair.automatic_release {
+        return refuse(
+            "AUTOMATIC_RELEASE_DISABLED",
+            "the repair policy does not allow automatic release".into(),
+        );
+    }
+    let path = artifacts::safe_join(&p.artifacts().join("repair"), incident_id)?
+        .join("candidates")
+        .join(format!("{candidate_hash}.json"));
+    let stored: Json = fs::read(&path)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .ok_or_else(|| {
+            format!("E_UNKNOWN_CANDIDATE: no stored candidate {candidate_hash} for {incident_id}")
+        })?;
+    let nodes = stored["patch"]["affected_nodes"]
+        .as_array()
+        .map_or(0, Vec::len);
+    if nodes != 1 {
+        return refuse(
+            "AUTOMATIC_RELEASE_SCOPE",
+            format!(
+                "the candidate changes {nodes} actions; only a change to one action is released automatically"
+            ),
+        );
+    }
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| e.to_string())?;
+    let earlier: Option<String> = rt.block_on(async {
+        let ctl = Control::open(p).await?;
+        sqlx::query_scalar(
+            "SELECT t.repair_id FROM repair_transitions t JOIN repairs r ON r.id = t.repair_id WHERE t.state = 'Applied' AND t.evidence = ?1 AND r.signature = (SELECT signature FROM repairs WHERE incident_id = ?2 AND candidate_hash = ?3 LIMIT 1) LIMIT 1",
+        )
+        .bind(POLICY_EVIDENCE)
+        .bind(incident_id)
+        .bind(candidate_hash)
+        .fetch_optional(&ctl.db)
+        .await
+        .map_err(|e| e.to_string())
+    })?;
+    drop(rt);
+    if let Some(repair) = earlier {
+        return refuse(
+            "AUTOMATIC_RELEASE_SPENT",
+            format!(
+                "repair {repair} was already released automatically for this failure signature, and the failure came back; apply this candidate yourself after reviewing it"
+            ),
+        );
+    }
+    apply(p, c, src, incident_id, candidate_hash, Authority::Policy, o)
+}
+
 pub fn apply(
     p: &Project,
     c: &Compiled,
     src: &str,
     incident_id: &str,
     candidate_hash: &str,
+    authority: Authority,
     o: &Options,
 ) -> Result<Outcome, String> {
     if !candidate_hash.chars().all(|ch| ch.is_ascii_hexdigit()) || candidate_hash.len() != 64 {
@@ -973,6 +1051,7 @@ pub fn apply(
         .and_then(|_| fs::rename(&tmp, &p.file))
         .map_err(|e| format!("cannot write source: {e}"))?;
     let repair_id = stored["repair_id"].as_str().unwrap_or_default().to_string();
+    let policy = authority == Authority::Policy;
     rt.block_on(async {
         sqlx::query("UPDATE repairs SET state = 'Applied', outcome = 'APPLIED', updated_ms = ?1 WHERE id = ?2")
             .bind(now_ms())
@@ -980,20 +1059,31 @@ pub fn apply(
             .execute(&ctl.db)
             .await
             .map_err(|e| e.to_string())?;
-        sqlx::query("INSERT INTO repair_transitions (repair_id, incident_id, state, candidate_hash, attempt, policy_sha256, evidence, at_ms) VALUES (?1, ?2, 'Applied', ?3, 0, ?4, '{}', ?5)")
+        sqlx::query("INSERT INTO repair_transitions (repair_id, incident_id, state, candidate_hash, attempt, policy_sha256, evidence, at_ms) VALUES (?1, ?2, 'Applied', ?3, 0, ?4, ?5, ?6)")
             .bind(&repair_id)
             .bind(incident_id)
             .bind(candidate_hash)
             .bind(pipeline::policy_hash(c))
+            .bind(if policy { POLICY_EVIDENCE } else { r#"{"authority":"operator"}"# })
             .bind(now_ms())
             .execute(&ctl.db)
             .await
             .map_err(|e| e.to_string())?;
-        ctl.set_outcome(incident_id, "repaired_by_local_apply").await
+        let outcome = if policy {
+            "repaired_by_automatic_release"
+        } else {
+            "repaired_by_local_apply"
+        };
+        ctl.set_outcome(incident_id, outcome).await
     })?;
     Ok(Outcome {
         exit: 0,
         state: "Applied".into(),
-        report: json!({ "applied": candidate_hash, "new_source_sha256": cand.source_sha256, "protected_tests": results.len() }),
+        report: json!({
+            "applied": candidate_hash,
+            "authority": if policy { "policy" } else { "operator" },
+            "new_source_sha256": cand.source_sha256,
+            "protected_tests": results.len(),
+        }),
     })
 }

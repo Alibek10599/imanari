@@ -14,6 +14,8 @@ const UNSUPPORTED_BLOCKS: &[&str] = &[
     "test",
     "secret",
 ];
+pub const FAILURE_CLASSES: &[&str] = &["exit", "readiness_timeout", "signal"];
+
 fn issuer_problem(v: &str) -> Option<&'static str> {
     let rest = if let Some(r) = v.strip_prefix("https://") {
         r
@@ -379,6 +381,7 @@ impl<'a> Checker<'a> {
                 "recovery",
                 "repair",
                 "canary",
+                "remedy",
             ],
             true,
         );
@@ -480,6 +483,11 @@ impl<'a> Checker<'a> {
             .blocks("repair")
             .next()
             .and_then(|b| self.repair(b, &actions, &action_blocks));
+        let mut remedies: Vec<Remedy> = top
+            .blocks("remedy")
+            .filter_map(|b| self.remedy(b, &adapters, &adapter_blocks))
+            .collect();
+        remedies.sort_by(|a, b| a.name.cmp(&b.name));
         let canaries: Vec<&Block> = top.blocks("canary").collect();
         if let Some(extra) = canaries.get(1) {
             self.err(
@@ -508,6 +516,7 @@ impl<'a> Checker<'a> {
             recovery: recovery?,
             repair: repair?,
             canary,
+            remedies,
         })
     }
 
@@ -2581,6 +2590,124 @@ impl<'a> Checker<'a> {
         })
     }
 
+    fn remedy(
+        &mut self,
+        b: &'a Block,
+        adapters: &[Adapter],
+        adapter_blocks: &BTreeSet<&str>,
+    ) -> Option<Remedy> {
+        let id = self.id(&["remedy", &b.name.name]);
+        let s = self.scope(
+            id.clone(),
+            b.span,
+            &b.entries,
+            &[
+                "on",
+                "adapter",
+                "operation",
+                "max_uses",
+                "window_seconds",
+                "verify_seconds",
+                "compensation",
+            ],
+            &[],
+            false,
+        );
+        let on = self.require(&s, "on").and_then(|v| {
+            let ValueKind::Array(items) = &v.kind else {
+                self.type_err(&s, v, "an array of failure classes");
+                return None;
+            };
+            let mut out: Vec<String> = Vec::new();
+            let mut ok = !items.is_empty();
+            if items.is_empty() {
+                self.err(
+                    "E_VALUE",
+                    "on needs at least one failure class",
+                    v.span,
+                    &id,
+                );
+            }
+            for item in items {
+                match &item.kind {
+                    ValueKind::Symbol(c) if FAILURE_CLASSES.contains(&c.as_str()) => {
+                        if out.contains(c) {
+                            self.err("E_DUPLICATE", format!("'{c}' listed twice"), item.span, &id);
+                            ok = false;
+                        } else {
+                            out.push(c.clone());
+                        }
+                    }
+                    ValueKind::Symbol(c) => {
+                        self.err(
+                            "E_VALUE",
+                            format!(
+                                "invalid failure class '{c}' (expected one of: {})",
+                                FAILURE_CLASSES.join(", ")
+                            ),
+                            item.span,
+                            &id,
+                        );
+                        ok = false;
+                    }
+                    _ => {
+                        self.type_err(&s, item, "a failure class symbol");
+                        ok = false;
+                    }
+                }
+            }
+            out.sort();
+            ok.then_some(out)
+        });
+        let adapter = self.symbol(&s, "adapter").and_then(|(n, span)| {
+            let found = adapters.iter().find(|a| a.name == n);
+            if found.is_none() && !adapter_blocks.contains(n) {
+                self.err("E_UNRESOLVED", format!("unknown adapter '{n}'"), span, &id);
+            }
+            found
+        });
+        let operation = self.symbol(&s, "operation").and_then(|(n, span)| {
+            let a = adapter?;
+            let Some(op) = a.operation(n) else {
+                self.err(
+                    "E_UNRESOLVED",
+                    format!("adapter '{}' has no operation '{n}'", a.name),
+                    span,
+                    &id,
+                );
+                return None;
+            };
+            if !op.inputs.is_empty() {
+                self.err(
+                    "E_UNSUPPORTED_FEATURE",
+                    format!(
+                        "operation '{}.{n}' declares inputs; a remedy has no event to fill them from, so it can only call an operation without inputs",
+                        a.name
+                    ),
+                    span,
+                    &id,
+                );
+                return None;
+            }
+            Some(op)
+        });
+        let uses = self.int(&s, "max_uses", 1, 10);
+        let window = self.int(&s, "window_seconds", 1, 86_400);
+        let verify = self.int(&s, "verify_seconds", 1, 3600);
+        let compensation = self.one_of(&s, "compensation", &["none"], &["automatic", "manual"]);
+        Some(Remedy {
+            id,
+            name: b.name.name.clone(),
+            on: on?,
+            adapter: adapter?.name.clone(),
+            operation: operation?.name.clone(),
+            max_uses: uses? as u32,
+            window_seconds: window? as u32,
+            verify_seconds: verify? as u32,
+            compensation: compensation?.into(),
+        })
+    }
+
     fn canary(&mut self, b: &'a Block) -> Option<Canary> {
         let id = self.id(&["canary", &b.name.name]);
         let s = self.scope(
@@ -2694,17 +2821,25 @@ impl<'a> Checker<'a> {
         });
         let release = self.require(&s, "automatic_release").and_then(|v| match v.kind {
             ValueKind::Bool(false) => Some(false),
+            ValueKind::Bool(true)
+                if attempts.is_some_and(|n| n > 0)
+                    && editable.as_ref().is_some_and(|e| !e.is_empty()) =>
+            {
+                Some(true)
+            }
             ValueKind::Bool(true) => {
-                self.err(
-                    "E_UNSUPPORTED_FEATURE",
-                    "automatic_release = true is not supported in Imanari 0.1; repairs require explicit local apply",
-                    v.span,
-                    &id,
-                );
+                if attempts.is_some() && editable.is_some() {
+                    self.err(
+                        "E_VALUE",
+                        "automatic_release = true needs max_attempts of at least 1 and at least one editable action",
+                        v.span,
+                        &id,
+                    );
+                }
                 None
             }
             _ => {
-                self.type_err(&s, v, "false");
+                self.type_err(&s, v, "true or false");
                 None
             }
         });
@@ -3023,6 +3158,16 @@ pub fn build_graph(app: &App) -> Graph {
     edge(&app.recovery.id, "recovers", &backend);
     if let Some(c) = &app.canary {
         edge(&c.id, "gates", &backend);
+    }
+    for r in &app.remedies {
+        node(&r.id, "remedy");
+        edge(&r.id, "recovers", &backend);
+        if let Some(op) = app
+            .adapter(&r.adapter)
+            .and_then(|a| a.operation(&r.operation))
+        {
+            edge(&r.id, "sends", &op.id);
+        }
     }
     for a in &app.repair.editable_actions {
         edge(&app.repair.id, "may_edit", &action_id(a));
