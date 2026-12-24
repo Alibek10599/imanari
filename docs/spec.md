@@ -1,6 +1,6 @@
 # Imanari: system language and adaptive runtime
 
-Version: 0.1-draft. Date: 2026-12-24. Status: draft specification. 0.1, the production-web release (tool version 0.3), the extended language (tool version 0.4) and adaptive operations (tool version 0.5) are implemented in this repository as a developer preview.
+Version: 0.1-draft. Date: 2026-12-24. Status: draft specification. 0.1, the production-web release (tool version 0.3), the extended language (tool version 0.4), adaptive operations (tool version 0.5) and mobile clients (tool version 0.6) are implemented in this repository as a developer preview.
 
 ## 1. Product contract
 
@@ -29,7 +29,7 @@ The reference application is Fieldwork: two users can create, list, and complete
 ### Subsequent releases
 
 1. Production web: real identity adapter, PostgreSQL, migration compatibility, a single deployment adapter, telemetry and staged releases. Delivered in tool version 0.3 (D16–D21 in [decisions](decisions.md)).
-2. Mobile: generated SwiftUI and Kotlin Compose views, shared generated API contracts, native extension boundaries, compatibility with older clients, and explicit offline policies. Generated client libraries (D29), frozen contract versions with a checked range of supported clients (D30), per-action offline queues (D31) and mobile sign-in (D32) are implemented. The clients are built and exercised in CI but not run on devices.
+2. Mobile: generated SwiftUI and Kotlin Compose views, shared generated API contracts, native extension boundaries, compatibility with older clients, and explicit offline policies. Generated client libraries (D29), frozen contract versions with a checked range of supported clients (D30), per-action offline queues (D31) and mobile sign-in (D32) are implemented. The clients are built and exercised in CI but not run on devices. Delivered in tool version 0.6.
 3. Extended language: typed business expressions and trusted native extensions, then durable workflows and external adapters. Typed expressions and `require` rules (D22), pure-function extensions (D23), durable workflows over the app's own actions (D24) and outbound adapters called from workflow steps (D25) are implemented. Delivered in tool version 0.4.
 4. Adaptive operations: canary deployment, external operational repair, evidence-based recovery selection, and narrowly scoped automatic repair releases. Canary deployment (D26), remedies through declared adapters chosen by recorded outcomes (D27) and automatic release of one-action repairs (D28) are implemented. Delivered in tool version 0.5.
 

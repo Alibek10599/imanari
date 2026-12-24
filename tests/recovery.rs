@@ -200,7 +200,12 @@ fn crash_mid_request_restarts_and_preserves_committed_data() {
 
 #[test]
 fn exhausted_budget_stops_durably_and_survives_supervisor_restart() {
-    let dir = project("recovery-exhaust");
+    fieldwork();
+    let dir = write_project(
+        "recovery-exhaust",
+        &FIXTURE.replace("window_seconds = 60;", "window_seconds = 3600;"),
+    )
+    .dir;
     let mut dev = Dev::start(
         &dir,
         &[("NARI_PORT", "0"), ("NARI_FAULT", "crash_on_start")],
