@@ -44,6 +44,11 @@ jobs:
       - if: runner.os == 'macOS'
         run: ls /opt/homebrew/opt/postgresql@*/bin/initdb || brew install postgresql@16
       - if: runner.os == 'Linux'
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - if: runner.os == 'Linux'
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: "8.9"

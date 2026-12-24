@@ -4,6 +4,15 @@ All notable changes to Imanari are documented here. The format follows [Keep a C
 
 ## [Unreleased]
 
+### Added
+
+- Mobile targets. `targets = [web, ios, android]` makes `nari build` also write a Swift package with SwiftUI views and a Gradle library module with Compose views. Each has a record type per entity, a function per action and a view per screen. They are libraries: the app project, signing and store packaging stay yours (D29).
+- The `mobile NAME { contract_version; min_client_version; }` block, required with a mobile target, and `nari contract freeze` / `nari contract show`. Frozen contracts live in `contracts/<version>.json`. `nari check` fails when the API changes a frozen version (`E_CONTRACT_CHANGED`) or would break a client version that is still served (`E_CLIENT_INCOMPATIBLE`), and `nari plan` refuses an unfrozen contract. Clients send `X-Nari-Contract`; versions below `min_client_version` get `426 CLIENT_TOO_OLD` (D30).
+- `offline ACTION { max_queued; max_age_seconds; on_conflict = discard; }` inside `mobile`. The generated clients store that action on the device when there is no connection and send it later with the same idempotency key. A change the backend then rejects is dropped and the user is told (D31).
+- Sign-in for mobile apps with `mode = oidc`: the system browser signs the user in and the app exchanges a one-time code, bound to a verifier only it holds, for the session (D32).
+- `examples/errands`, an app with both mobile targets and a frozen contract.
+- `/_nari/health` reports `contract_version` and `min_client_version`.
+
 ## [0.5.0] - 2026-12-24
 
 ### Changed
