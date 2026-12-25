@@ -318,6 +318,14 @@ fn docker_blue_green_releases_switch_without_dropping_requests() {
     let var = "NARI_TEST_DEPLOY_DATABASE_URL";
     let mut pg_args = plan_args.to_vec();
     pg_args.extend(["--database-url-env", var]);
+    let mut scraped = pg_args.clone();
+    scraped.extend(["--metrics-token-env", "NARI_TEST_METRICS_TOKEN"]);
+    let (exit, with_metrics) = nari(&dir, &scraped, &[]);
+    assert_eq!(exit, Some(0), "{with_metrics}");
+    assert_eq!(
+        with_metrics["plan"]["resources"][2]["secrets"]["NARI_METRICS_TOKEN"],
+        "env:NARI_TEST_METRICS_TOKEN"
+    );
     let (exit, v) = nari(&dir, &pg_args, &[]);
     assert_eq!(exit, Some(0), "{v}");
     assert_eq!(
@@ -333,14 +341,6 @@ fn docker_blue_green_releases_switch_without_dropping_requests() {
     assert_eq!(
         v["plan"]["resources"][2]["secrets"],
         json!({ "NARI_DATABASE_URL": format!("env:{var}") })
-    );
-    let mut scraped = pg_args.clone();
-    scraped.extend(["--metrics-token-env", "NARI_TEST_METRICS_TOKEN"]);
-    let (exit, with_metrics) = nari(&dir, &scraped, &[]);
-    assert_eq!(exit, Some(0), "{with_metrics}");
-    assert_eq!(
-        with_metrics["plan"]["resources"][2]["secrets"]["NARI_METRICS_TOKEN"],
-        "env:NARI_TEST_METRICS_TOKEN"
     );
     let h3 = v["plan_sha256"].as_str().unwrap().to_string();
     let r = nari(&dir, &["release", &h3], &[]);
