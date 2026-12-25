@@ -323,3 +323,16 @@ Five gaps from `progress.md` are closed together.
 - **Readiness timeout.** `NARI_READY_TIMEOUT_MS` sets how long the supervisor waits for a worker to report ready. With the new `hang_on_start` fault it makes the timeout path testable in seconds.
 
 Acceptance impact: none for 0.1. `tests/recovery.rs` covers file modes, the timeout path and verification across a supervisor restart; `tests/workflows.rs` covers retention.
+
+## D35 Metrics export: a Prometheus endpoint behind its own token
+
+Telemetry (D17) could only be read with the owner token, which a deployment generates per color and never shows. Nothing outside could collect it.
+
+`GET /_nari/metrics/prometheus` returns the same counters in the Prometheus text format: requests per action and status, a latency histogram per action, dropped telemetry events, workflow instances per state and adapter calls per outcome. It exists only when the operator sets `NARI_METRICS_TOKEN` (at least 32 printable characters) and answers only `Authorization: Bearer <token>`. `nari plan --metrics-token-env VAR` passes the token to a deployment as a secret, like the database URL.
+
+- **A separate, read-only token.** The owner token can stop the process. A scraper's credential must not, so the two tokens do not open each other's routes.
+- **No Host check on this route.** The Host check protects cookie sessions against DNS rebinding. This route takes no cookie, and a scraper reaches the app by a service name the app does not know.
+- **Pull, not push.** The app opens no connection for telemetry, so egress stays what the source declares.
+- **Still in memory.** Counters restart with the process and are per instance. A scraper keeps the history; during a release it sees whichever color the proxy routes to.
+
+Acceptance impact: none for 0.1. `tests/runtime.rs` covers the token rules, the output and that it carries no payloads or identities.

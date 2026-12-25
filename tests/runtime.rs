@@ -196,7 +196,12 @@ fn metrics_are_owner_only_bounded_and_payload_free() {
     let b = fieldwork();
     let dir = scratch("metrics");
     let owner = "metrics-owner-token";
-    let (app, a, _) = app_with_sessions(b, &dir.join("app.db"), &[("NARI_OWNER_TOKEN", owner)]);
+    let scrape = "scrape-token-0123456789abcdef0123456789";
+    let (app, a, _) = app_with_sessions(
+        b,
+        &dir.join("app.db"),
+        &[("NARI_OWNER_TOKEN", owner), ("NARI_METRICS_TOKEN", scrape)],
+    );
     let port = app.port;
     assert_eq!(create(port, &a, "metrics secret", "m1").status, 200);
     assert_eq!(create(port, &a, "", "m2").status, 400);
@@ -246,6 +251,62 @@ fn metrics_are_owner_only_bounded_and_payload_free() {
     for secret in ["metrics secret", "probe_", a.actor.as_str(), owner] {
         assert!(!text.contains(secret), "metrics leak {secret}");
     }
+
+    let prometheus = |headers: &[(&str, &str)]| {
+        http::request(
+            port,
+            "GET",
+            "/_nari/metrics/prometheus",
+            headers,
+            b"",
+            TIMEOUT,
+        )
+        .unwrap()
+    };
+    assert_eq!(prometheus(&[]).status, 401);
+    assert_eq!(
+        prometheus(&[("Authorization", &format!("Bearer {owner}"))]).status,
+        401,
+        "the owner token does not open the scrape endpoint"
+    );
+    assert_eq!(
+        get(scrape).status,
+        403,
+        "the scrape token does not open owner routes"
+    );
+    let r = prometheus(&[
+        ("Authorization", &format!("Bearer {scrape}")),
+        ("Host", "fieldwork.internal:9000"),
+    ]);
+    assert_eq!(r.status, 200);
+    assert!(r.header("content-type").unwrap().starts_with("text/plain"));
+    let text = String::from_utf8(r.body).unwrap();
+    for line in [
+        "nari_action_requests_total{action=\"create_task\",status=\"200\"} 1",
+        "nari_action_requests_total{action=\"create_task\",status=\"400\"} 1",
+        "nari_action_requests_total{action=\"(unknown)\",status=\"404\"} 3",
+        "nari_action_duration_seconds_bucket{action=\"create_task\",le=\"+Inf\"} 2",
+        "nari_action_duration_seconds_count{action=\"create_task\"} 2",
+        "nari_telemetry_dropped_events_total 0",
+    ] {
+        assert!(text.lines().any(|l| l == line), "missing {line} in\n{text}");
+    }
+    for secret in ["metrics secret", "probe_", a.actor.as_str(), owner, scrape] {
+        assert!(!text.contains(secret), "scrape leaks {secret}");
+    }
+
+    let dir = scratch("metrics-off");
+    let (app, _, _) = app_with_sessions(b, &dir.join("app.db"), &[]);
+    let off = http::request(
+        app.port,
+        "GET",
+        "/_nari/metrics/prometheus",
+        &[("Authorization", &format!("Bearer {scrape}"))],
+        b"",
+        TIMEOUT,
+    )
+    .unwrap();
+    assert_eq!(off.status, 404, "no scrape endpoint without a token");
 }
 
 #[test]

@@ -334,6 +334,14 @@ fn docker_blue_green_releases_switch_without_dropping_requests() {
         v["plan"]["resources"][2]["secrets"],
         json!({ "NARI_DATABASE_URL": format!("env:{var}") })
     );
+    let mut scraped = pg_args.clone();
+    scraped.extend(["--metrics-token-env", "NARI_TEST_METRICS_TOKEN"]);
+    let (exit, with_metrics) = nari(&dir, &scraped, &[]);
+    assert_eq!(exit, Some(0), "{with_metrics}");
+    assert_eq!(
+        with_metrics["plan"]["resources"][2]["secrets"]["NARI_METRICS_TOKEN"],
+        "env:NARI_TEST_METRICS_TOKEN"
+    );
     let h3 = v["plan_sha256"].as_str().unwrap().to_string();
     let r = nari(&dir, &["release", &h3], &[]);
     assert_eq!(failure(&r), (Some(3), "E_SECRET_MISSING"));

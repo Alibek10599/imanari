@@ -913,6 +913,7 @@ struct Shared {
     instance: String,
     owner_hash: Option<String>,
     owner_token: Option<String>,
+    metrics_token: Option<String>,
     fault: Option<(FaultPoint, String)>,
     mutations_per_minute: usize,
     shutdown: watch::Sender<bool>,
@@ -940,6 +941,7 @@ struct ActionStats {
     by_status: BTreeMap<u16, u64>,
     buckets: [u64; LATENCY_BOUNDS_US.len() + 1],
     max_us: u64,
+    sum_us: u64,
 }
 
 impl ActionStats {
@@ -949,6 +951,7 @@ impl ActionStats {
         let i = LATENCY_BOUNDS_US.partition_point(|b| *b < e.micros);
         self.buckets[i] += 1;
         self.max_us = self.max_us.max(e.micros);
+        self.sum_us = self.sum_us.saturating_add(e.micros);
     }
 
     fn quantile_le(&self, q: f64) -> u64 {
@@ -1009,6 +1012,42 @@ impl Telemetry {
         {
             self.dropped.fetch_add(1, Ordering::Relaxed);
         }
+    }
+
+    fn exposition(&self) -> String {
+        let mut out = String::from(
+            "# TYPE nari_action_requests_total counter\n# TYPE nari_action_duration_seconds histogram\n",
+        );
+        if let Ok(stats) = self.stats.lock() {
+            for (action, s) in stats.iter() {
+                for (status, n) in &s.by_status {
+                    out.push_str(&format!(
+                        "nari_action_requests_total{{action=\"{action}\",status=\"{status}\"}} {n}\n"
+                    ));
+                }
+                let mut seen = 0;
+                for (i, n) in s.buckets.iter().enumerate() {
+                    seen += n;
+                    let le = match LATENCY_BOUNDS_US.get(i) {
+                        Some(us) => format!("{}", *us as f64 / 1e6),
+                        None => "+Inf".to_string(),
+                    };
+                    out.push_str(&format!(
+                        "nari_action_duration_seconds_bucket{{action=\"{action}\",le=\"{le}\"}} {seen}\n"
+                    ));
+                }
+                out.push_str(&format!(
+                    "nari_action_duration_seconds_sum{{action=\"{action}\"}} {}\nnari_action_duration_seconds_count{{action=\"{action}\"}} {}\n",
+                    s.sum_us as f64 / 1e6,
+                    s.requests
+                ));
+            }
+        }
+        out.push_str(&format!(
+            "# TYPE nari_telemetry_dropped_events_total counter\nnari_telemetry_dropped_events_total {}\n",
+            self.dropped.load(Ordering::Relaxed)
+        ));
+        out
     }
 
     fn snapshot(&self) -> Value {
@@ -2433,6 +2472,59 @@ async fn metrics_route(State(app): State<Arc<Shared>>, headers: HeaderMap) -> Re
     ))
 }
 
+fn label(v: &str) -> String {
+    v.replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n")
+}
+
+async fn prometheus_route(State(app): State<Arc<Shared>>, headers: HeaderMap) -> Response {
+    let Some(expected) = app.metrics_token.as_deref() else {
+        return secure_headers(StatusCode::NOT_FOUND.into_response());
+    };
+    let given = header_str(&headers, header::AUTHORIZATION)
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .unwrap_or_default();
+    if !same(expected, given) {
+        return secure_headers(StatusCode::UNAUTHORIZED.into_response());
+    }
+    let mut out = app.telemetry.exposition();
+    out.push_str(&format!(
+        "# TYPE nari_build_info gauge\nnari_build_info{{app=\"{}\",source_sha256=\"{}\"}} 1\n",
+        label(app.spec.name),
+        app.spec.source_sha256
+    ));
+    if let Some(w) = workflow_counts(&app).await {
+        out.push_str("# TYPE nari_workflow_instances gauge\n");
+        for (name, states) in w["current"].as_object().into_iter().flatten() {
+            for (state, n) in states.as_object().into_iter().flatten() {
+                out.push_str(&format!(
+                    "nari_workflow_instances{{workflow=\"{name}\",state=\"{state}\"}} {n}\n"
+                ));
+            }
+        }
+    }
+    if !app.spec.adapters.is_empty() {
+        out.push_str("# TYPE nari_adapter_calls_total counter\n");
+        if let Ok(stats) = app.egress.lock() {
+            for (adapter, outcomes) in stats.iter() {
+                for (outcome, n) in outcomes {
+                    out.push_str(&format!(
+                        "nari_adapter_calls_total{{adapter=\"{adapter}\",outcome=\"{}\"}} {n}\n",
+                        label(outcome)
+                    ));
+                }
+            }
+        }
+    }
+    let mut resp = out.into_response();
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/plain; version=0.0.4; charset=utf-8"),
+    );
+    secure_headers(resp)
+}
+
 async fn shutdown_route(State(app): State<Arc<Shared>>, headers: HeaderMap) -> Response {
     let rid = new_uuid();
     if !app.owner(&headers, true) {
@@ -2493,6 +2585,7 @@ pub struct Config {
     pub bind: std::net::IpAddr,
     pub port: u16,
     pub owner_token: Option<String>,
+    pub metrics_token: Option<String>,
     pub supervised: bool,
     pub fault: Option<String>,
 }
@@ -2549,6 +2642,17 @@ impl Config {
             owner_token: std::env::var("NARI_OWNER_TOKEN")
                 .ok()
                 .filter(|t| !t.is_empty()),
+            metrics_token: match std::env::var("NARI_METRICS_TOKEN") {
+                Ok(t) if t.is_empty() => None,
+                Ok(t) if t.len() >= 32 && t.bytes().all(|b| b.is_ascii_graphic()) => Some(t),
+                Ok(_) => {
+                    return Err(
+                        "NARI_METRICS_TOKEN must be at least 32 printable ASCII characters"
+                            .to_string(),
+                    );
+                }
+                Err(_) => None,
+            },
             supervised: std::env::var("NARI_SUPERVISED").is_ok_and(|v| v == "1"),
             fault: std::env::var("NARI_FAULT").ok().filter(|f| !f.is_empty()),
             mutations_per_minute: match std::env::var("NARI_MUTATIONS_PER_MINUTE") {
@@ -3429,6 +3533,7 @@ async fn serve(spec: &'static AppSpec) -> ExitCode {
         instance: new_uuid(),
         owner_hash: cfg.owner_token.as_deref().map(|t| sha256_hex(t.as_bytes())),
         owner_token: cfg.owner_token.clone(),
+        metrics_token: cfg.metrics_token.clone(),
         fault,
         mutations_per_minute: cfg.mutations_per_minute,
         shutdown: tx,
@@ -3448,6 +3553,7 @@ async fn serve(spec: &'static AppSpec) -> ExitCode {
         .route("/_nari/session", get(session_route))
         .route("/_nari/health", get(health_route))
         .route("/_nari/metrics", get(metrics_route))
+        .route("/_nari/metrics/prometheus", get(prometheus_route))
         .route("/_nari/control/shutdown", post(shutdown_route))
         .fallback(static_route);
     if dev {

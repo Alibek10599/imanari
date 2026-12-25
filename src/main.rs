@@ -113,6 +113,12 @@ enum Command {
             help = "Environment variable holding the OIDC client secret, read at release"
         )]
         oidc_secret_env: Option<String>,
+        #[arg(
+            long,
+            value_name = "VAR",
+            help = "Environment variable holding the token for /_nari/metrics/prometheus, read at release"
+        )]
+        metrics_token_env: Option<String>,
         #[arg(long, help = "Host address to publish on (default 127.0.0.1)")]
         publish_address: Option<std::net::IpAddr>,
     },
@@ -266,6 +272,7 @@ fn run(cli: Cli, json: bool) -> CmdResult {
             production,
             public_url,
             oidc_secret_env,
+            metrics_token_env,
             publish_address,
         } => plan(
             &project(cli.project)?,
@@ -276,6 +283,7 @@ fn run(cli: Cli, json: bool) -> CmdResult {
                 production,
                 public_url,
                 oidc_secret_env,
+                metrics_token_env,
                 publish_address,
             },
         ),
