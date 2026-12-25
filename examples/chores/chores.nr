@@ -143,6 +143,7 @@ app chores {
 
   workflow remind_later {
     on = add_chore;
+    keep_finished_days = 30;
 
     step pause {
       wait_seconds = 3600;

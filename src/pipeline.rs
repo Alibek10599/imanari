@@ -256,27 +256,7 @@ pub fn compile_app(
     }
     if !output.status.success() {
         if diags.is_empty() {
-            let dependency = [
-                "failed to get",
-                "download",
-                "registry",
-                "network",
-                "failed to load source",
-                "offline",
-            ]
-            .iter()
-            .any(|k| stderr.contains(k));
-            let (code, msg) = if dependency {
-                (
-                    "E_DEPENDENCIES",
-                    "dependency installation failed (this is not a source validation error); run `nari build` once with network access",
-                )
-            } else {
-                (
-                    "E_BACKEND_COMPILE",
-                    "cargo failed to build the generated backend",
-                )
-            };
+            let (code, msg) = cargo_failure(&stderr);
             diags.push(
                 Diagnostic::error(code, msg, &c.file, Span::default())
                     .details(stderr.trim().to_string()),
@@ -365,4 +345,39 @@ pub fn build_in(p: &Project, c: &Compiled, target: &Path) -> Result<Built, (u8, 
     });
     write_file(&out, "manifest.json", ir::canonical(&manifest) + "\n").map_err(io)?;
     Ok(Built { binary, manifest })
+}
+
+fn cargo_failure(stderr: &str) -> (&'static str, &'static str) {
+    let dependency = [
+        "failed to get",
+        "download",
+        "registry",
+        "network",
+        "failed to load source",
+        "offline",
+    ]
+    .iter()
+    .any(|k| stderr.contains(k));
+    if dependency {
+        (
+            "E_DEPENDENCIES",
+            "dependency installation failed (this is not a source validation error); run `nari build` once with network access",
+        )
+    } else {
+        (
+            "E_BACKEND_COMPILE",
+            "cargo failed to build the generated backend",
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn missing_dependencies_are_not_reported_as_source_errors() {
+        let offline = "error: failed to get `axum` as a dependency of package `app`";
+        assert_eq!(super::cargo_failure(offline).0, "E_DEPENDENCIES");
+        let compile = "error[E0308]: mismatched types";
+        assert_eq!(super::cargo_failure(compile).0, "E_BACKEND_COMPILE");
+    }
 }

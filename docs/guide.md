@@ -447,6 +447,7 @@ A workflow does something later, after the request that started it has finished.
 ```nari
 workflow remind_later {
   on = add_chore;
+  keep_finished_days = 30;
 
   step pause {
     wait_seconds = 3600;
@@ -473,6 +474,8 @@ workflow remind_later {
 Every time `add_chore` commits, an hour later the app calls `remind` on the new chore and then `log_reminder`. `@event` is the record the trigger saved, so `@event.revision` is the revision the chore had then. If the user finished the chore in the meantime, its revision moved on, `remind` answers `409 REVISION_CONFLICT`, and the workflow stops there. Nothing is flagged and nothing is logged. That is usually what "remind me unless I did it" means.
 
 A step either waits (`wait_seconds`) or runs one of the app's insert or update actions. `arguments` must give every input of that action a value of the right type. Steps run in order, as the user whose request started the workflow, so a step can only touch that user's records.
+
+`keep_finished_days` is optional. With it, the record of a workflow that finished is deleted after that many days. Without it, records are kept. A workflow that failed is always kept, so you can look at it.
 
 What you can rely on:
 

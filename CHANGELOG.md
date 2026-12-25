@@ -4,6 +4,17 @@ All notable changes to Imanari are documented here. The format follows [Keep a C
 
 ## [Unreleased]
 
+### Added
+
+- `keep_finished_days` on a workflow deletes successfully finished instances after that many days. Failed instances are kept (D33).
+- Incidents are linked: a new incident names the previous one with the same failure signature in `supersedes`, and an incident whose recovery did not hold gets `revoked_by`.
+- `NARI_READY_TIMEOUT_MS` for `nari dev`, and the `hang_on_start` fault.
+
+### Fixed
+
+- SQLite WAL and SHM files of the app and control databases were created with the process umask. They are now private (`0600`) like the main files.
+- Restarting `nari dev` forgot which recovery was still being verified, so a failure that came straight back was not recorded as `recurred`.
+
 ## [0.6.0] - 2026-12-24
 
 ### Added

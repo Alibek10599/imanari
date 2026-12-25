@@ -149,7 +149,8 @@ With `mode = oidc` the app has no seeded users or bootstrap link. `/_nari/login`
 | `NARI_DATABASE_URL` | A `postgres://` URL. The app then uses PostgreSQL instead of the SQLite file, over TLS when the URL's `sslmode` asks for it (rustls with the bundled webpki roots) |
 | `NARI_PUBLIC_URL`, `NARI_OIDC_CLIENT_SECRET` | For `mode = oidc`: the URL browsers use to reach the app, and the client secret if the provider issued one |
 | `NARI_BIND` | Trusted operator override of the listen address; deployment images set `0.0.0.0` inside the container |
-| `NARI_FAULT` | Dev and test fault injection: `crash_on_start`, `crash_on_request:<action>`, `crash_before_commit:<action>`, `crash_after_commit:<action>` |
+| `NARI_FAULT` | Dev and test fault injection: `crash_on_start`, `hang_on_start`, `crash_on_request:<action>`, `crash_before_commit:<action>`, `crash_after_commit:<action>` |
+| `NARI_READY_TIMEOUT_MS` | How long `nari dev` waits for the backend to report ready before restarting it (100..600000, default 30000) |
 | `NARI_SECRET_<NAME>` | The value of an adapter's `secret = <name>`, sent as a bearer token; required at startup |
 | `NARI_ADAPTER_<NAME>_URL`, `NARI_EGRESS=off` | Local override of an adapter's base URL, and holding all adapter calls (`nari test` always sets it) |
 | `NARI_MUTATIONS_PER_MINUTE` | Operator override of the per-actor mutation limit (default 60); the check still runs |

@@ -838,10 +838,11 @@ pub fn rust_main(c: &Compiled, fingerprint: &str) -> (String, Vec<Region>) {
             e.line(
                 2,
                 &format!(
-                    "rt::WorkflowSpec {{ name: {}, on: {}, version: {}, steps: &[",
+                    "rt::WorkflowSpec {{ name: {}, on: {}, version: {}, keep_finished_days: {}, steps: &[",
                     rs(&w.name),
                     rs(&w.on),
-                    rs(&w.version)
+                    rs(&w.version),
+                    w.keep_finished_days.unwrap_or(0)
                 ),
             );
             for (si, step) in w.steps.iter().enumerate() {

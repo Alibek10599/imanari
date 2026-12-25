@@ -13,7 +13,14 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
 
 pub const TARGET: &str = "backend";
-const READY_TIMEOUT: Duration = Duration::from_secs(30);
+fn ready_timeout() -> Duration {
+    let ms = std::env::var("NARI_READY_TIMEOUT_MS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|ms| (100..=600_000).contains(ms))
+        .unwrap_or(30_000);
+    Duration::from_millis(ms)
+}
 const EXIT_CONFIG: i32 = 77;
 const EXIT_MIGRATION: i32 = 78;
 
@@ -99,6 +106,7 @@ impl Control {
     pub async fn open(p: &Project) -> Result<Control, String> {
         let dir = artifacts::prepare(p)?;
         let path = artifacts::safe_join(&dir, "control.db")?;
+        imanari_runtime::private_database(&path);
         let opts = SqliteConnectOptions::new()
             .filename(&path)
             .create_if_missing(true)
@@ -109,8 +117,9 @@ impl Control {
             .connect_with(opts)
             .await
             .map_err(|e| format!("cannot open control database: {e}"))?;
-        artifacts::restrict(&path, 0o600);
+        imanari_runtime::private_database(&path);
         for stmt in [
+            "CREATE TABLE IF NOT EXISTS verifying (target TEXT PRIMARY KEY NOT NULL, incident_id TEXT NOT NULL, signature TEXT NOT NULL, verify_ms INTEGER NOT NULL) STRICT",
             "CREATE TABLE IF NOT EXISTS supervisor (target TEXT PRIMARY KEY NOT NULL, state TEXT NOT NULL, owner_token TEXT, pid INTEGER, port INTEGER, instance TEXT, binary_sha256 TEXT, reason TEXT, updated_ms INTEGER NOT NULL) STRICT",
             "CREATE TABLE IF NOT EXISTS restarts (id INTEGER PRIMARY KEY AUTOINCREMENT, target TEXT NOT NULL, at_ms INTEGER NOT NULL, incident_id TEXT NOT NULL) STRICT",
             "CREATE TABLE IF NOT EXISTS transitions (id INTEGER PRIMARY KEY AUTOINCREMENT, target TEXT NOT NULL, from_state TEXT, to_state TEXT NOT NULL, detail TEXT NOT NULL, at_ms INTEGER NOT NULL) STRICT",
@@ -202,13 +211,61 @@ impl Control {
             .map_err(|e| e.to_string())
     }
 
+    pub async fn verifying(&self) -> Result<Option<(String, String, u64)>, String> {
+        let row: Option<(String, String, i64)> = sqlx::query_as(
+            "SELECT incident_id, signature, verify_ms FROM verifying WHERE target = ?1",
+        )
+        .bind(TARGET)
+        .fetch_optional(&self.db)
+        .await
+        .map_err(|e| e.to_string())?;
+        Ok(row.map(|(id, signature, ms)| (id, signature, ms.max(0) as u64)))
+    }
+
+    pub async fn set_verifying(&self, v: Option<(&str, &str, u64)>) -> Result<(), String> {
+        let q = match v {
+            Some((id, signature, ms)) => sqlx::query(
+                "INSERT INTO verifying (target, incident_id, signature, verify_ms) VALUES (?1, ?2, ?3, ?4) ON CONFLICT(target) DO UPDATE SET incident_id = excluded.incident_id, signature = excluded.signature, verify_ms = excluded.verify_ms",
+            )
+            .bind(TARGET)
+            .bind(id.to_string())
+            .bind(signature.to_string())
+            .bind(ms as i64),
+            None => sqlx::query("DELETE FROM verifying WHERE target = ?1").bind(TARGET),
+        };
+        q.execute(&self.db).await.map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
     pub async fn record_incident(&self, record: &Json, restart: bool) -> Result<(), String> {
-        let record = redact(record);
+        let mut record = redact(record);
         let id = record["incident_id"]
             .as_str()
             .unwrap_or_default()
             .to_string();
         let mut tx = self.db.begin().await.map_err(|e| e.to_string())?;
+        let earlier: Option<(String, String)> = sqlx::query_as(
+            "SELECT id, record FROM incidents WHERE signature = ?1 ORDER BY created_ms DESC, rowid DESC LIMIT 1",
+        )
+        .bind(record["failure_signature"].as_str().unwrap_or_default())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+        let mut revoked = None;
+        if let Some((earlier_id, earlier_record)) = earlier {
+            record["supersedes"] = json!(earlier_id);
+            let mut j: Json = serde_json::from_str(&earlier_record).unwrap_or(Json::Null);
+            if j["outcome"] == "recurred" && j["revoked_by"].is_null() {
+                j["revoked_by"] = json!(id);
+                sqlx::query("UPDATE incidents SET record = ?1 WHERE id = ?2")
+                    .bind(ir::canonical_compact(&j))
+                    .bind(&earlier_id)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                revoked = Some(j);
+            }
+        }
         sqlx::query("INSERT INTO incidents (id, target_id, kind, signature, outcome, record, created_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)")
             .bind(&id)
             .bind(record["target_id"].as_str().unwrap_or_default())
@@ -230,6 +287,9 @@ impl Control {
                 .map_err(|e| e.to_string())?;
         }
         tx.commit().await.map_err(|e| e.to_string())?;
+        if let Some(j) = revoked {
+            self.export(&j)?;
+        }
         self.export(&record)
     }
 
@@ -652,7 +712,7 @@ async fn wait_ready(child: &mut Child, emit: &dyn Fn(&str, Json)) -> Waited {
         return Waited::Timeout;
     };
     let mut lines = BufReader::new(stdout).lines();
-    let deadline = tokio::time::sleep(READY_TIMEOUT);
+    let deadline = tokio::time::sleep(ready_timeout());
     tokio::pin!(deadline);
     loop {
         tokio::select! {
@@ -744,7 +804,7 @@ pub async fn run_dev(
     let signal = shutdown_signal();
     tokio::pin!(signal);
     let mut pending_incident: Option<(String, bool, u64)> = None;
-    let mut recovered: Option<(String, String, u64)> = None;
+    let mut recovered = ctl.verifying().await?;
     let mut last_signature = String::new();
     loop {
         let token = crate::random_hex(32);
@@ -776,6 +836,8 @@ pub async fn run_dev(
                         "recovered_by_restart"
                     };
                     ctl.set_outcome(&id, outcome).await?;
+                    ctl.set_verifying(Some((&id, &last_signature, verify_ms)))
+                        .await?;
                     recovered = Some((id, last_signature.clone(), verify_ms));
                 }
                 emit(
@@ -804,6 +866,10 @@ pub async fn run_dev(
                             let _ = child.kill().await;
                         }
                         drop(stdin);
+                        if let Some((id, signature, verify_ms)) = &recovered {
+                            let left = verify_ms.saturating_sub(started.elapsed().as_millis() as u64);
+                            ctl.set_verifying((left > 0).then_some((id, signature, left))).await?;
+                        }
                         ctl.transition(State::Stopped, "deliberate shutdown", None).await?;
                         emit("state", json!({ "state": "Stopped" }));
                         return Ok(DevExit::Stopped);
@@ -855,11 +921,11 @@ pub async fn run_dev(
                 &desc
             }
         );
-        if let Some((id, earlier, verify_ms)) = recovered.take()
-            && earlier == signature
-            && uptime < verify_ms
-        {
-            ctl.set_outcome(&id, "recurred").await?;
+        if let Some((id, earlier, verify_ms)) = recovered.take() {
+            ctl.set_verifying(None).await?;
+            if earlier == signature && uptime < verify_ms {
+                ctl.set_outcome(&id, "recurred").await?;
+            }
         }
         last_signature = signature.clone();
         if used >= i64::from(policy.max_restarts) {

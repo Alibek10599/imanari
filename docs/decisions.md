@@ -311,3 +311,15 @@ For an app with a `mobile` block, `/_nari/login?client_challenge=<hex>` starts t
 The generated views open the system browser for this. A `local_dev` app signs in with the bootstrap token `nari dev` prints instead. Mobile sessions are the same sessions as in the browser, with the same eight-hour lifetime and CSRF token.
 
 Acceptance impact: none for 0.1. `tests/oidc.rs` runs the flow against the test identity provider, including a stolen code, a reused code and an app without mobile clients.
+
+## D33 Hardening after the roadmaps: what the supervisor remembers, and what is deleted
+
+Five gaps from `progress.md` are closed together.
+
+- **Database files.** SQLite gives its WAL and SHM files the mode of the main file. The app and control databases are now created with mode `0600` before SQLite opens them, so the side files are private from the first write. Existing side files are tightened at start.
+- **Recovery under verification.** The incident whose recovery is still being verified is stored in the control database with the time left. A supervisor that restarts continues the verification, and a deliberate stop keeps only the time the worker had not yet run. Before this, a restart of `nari dev` forgot it, and a failure that came straight back was never recorded as `recurred`.
+- **Incident links.** A new incident names the previous incident with the same failure signature in `supersedes`. When that previous incident was marked `recurred`, it gets the new incident in `revoked_by`: the claim that it was resolved is withdrawn by the incident that disproved it. Nothing else sets `revoked_by`.
+- **Workflow records.** `keep_finished_days` on a workflow deletes successfully finished instances after that many days. It is optional and off by default, because deleting records is a choice the source should state. It is not part of the workflow version, so changing it does not strand running instances. Failed instances are never deleted.
+- **Readiness timeout.** `NARI_READY_TIMEOUT_MS` sets how long the supervisor waits for a worker to report ready. With the new `hang_on_start` fault it makes the timeout path testable in seconds.
+
+Acceptance impact: none for 0.1. `tests/recovery.rs` covers file modes, the timeout path and verification across a supervisor restart; `tests/workflows.rs` covers retention.

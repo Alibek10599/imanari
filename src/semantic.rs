@@ -1951,7 +1951,18 @@ impl<'a> Checker<'a> {
     ) -> Option<Workflow> {
         let name = b.name.name.as_str();
         let id = self.id(&["workflow", name]);
-        let s = self.scope(id.clone(), b.span, &b.entries, &["on"], &["step"], false);
+        let s = self.scope(
+            id.clone(),
+            b.span,
+            &b.entries,
+            &["on", "keep_finished_days"],
+            &["step"],
+            false,
+        );
+        let keep = s
+            .props
+            .get("keep_finished_days")
+            .map(|p| self.int_value(&s, &p.value, "keep_finished_days", 1, 3650));
         let mutating = [ActionKind::Insert, ActionKind::Update];
         let trigger = self.resolve_action(&s, "on", &mutating, actions, action_blocks);
         let event = trigger.and_then(|a| entities.iter().find(|e| e.name == a.entity));
@@ -2112,15 +2123,22 @@ impl<'a> Checker<'a> {
             ok = false;
         }
         let trigger = trigger?;
+        let keep = match keep {
+            Some(days) => Some(days? as u32),
+            None => None,
+        };
         ok.then(|| {
-            Workflow {
+            let mut w = Workflow {
                 id,
                 name: name.into(),
                 on: trigger.name.clone(),
                 steps,
                 version: String::new(),
+                keep_finished_days: None,
             }
-            .versioned()
+            .versioned();
+            w.keep_finished_days = keep;
+            w
         })
     }
 

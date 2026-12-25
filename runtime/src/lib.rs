@@ -159,6 +159,7 @@ pub struct WorkflowSpec {
     pub name: &'static str,
     pub on: &'static str,
     pub version: &'static str,
+    pub keep_finished_days: u32,
     pub steps: &'static [Step],
 }
 
@@ -1056,7 +1057,29 @@ async fn run_workflows(app: Arc<Shared>) {
         return;
     }
     let mut stop = app.shutdown.subscribe();
+    let mut pruned_ms = 0;
     loop {
+        if now_ms() - pruned_ms >= 60_000 {
+            pruned_ms = now_ms();
+            for w in app
+                .spec
+                .workflows
+                .iter()
+                .filter(|w| w.keep_finished_days > 0)
+            {
+                let before = pruned_ms - i64::from(w.keep_finished_days) * 86_400_000;
+                if let Err(e) = app
+                    .db
+                    .execute(
+                        "DELETE FROM \"_nari_workflows\" WHERE \"workflow\" = $1 AND \"state\" = 'done' AND \"updated_ms\" < $2",
+                        &[w.name.into(), before.into()],
+                    )
+                    .await
+                {
+                    log(&format!("workflow retention: {e}"));
+                }
+            }
+        }
         let worked = match workflow_tick(&app).await {
             Ok(n) => n > 0,
             Err(e) => {
@@ -2776,7 +2799,7 @@ fn parse_fault(f: &str) -> Result<Option<(FaultPoint, String)>, String> {
         "crash_before_commit" => FaultPoint::BeforeCommit,
         "crash_after_commit" => FaultPoint::AfterCommit,
         "crash_on_request" => FaultPoint::OnRequest,
-        "crash_on_start" | "crash_while_file" => return Ok(None),
+        "crash_on_start" | "crash_while_file" | "hang_on_start" => return Ok(None),
         _ => return Err(format!("unknown NARI_FAULT '{f}'")),
     };
     Ok(Some((p, action.to_string())))
@@ -3024,6 +3047,7 @@ async fn connect(target: &DbTarget) -> Result<(Pool, bool), OpenError> {
                 check_db_path(path).map_err(OpenError::Config)?;
             }
             let existed = path.exists();
+            private_database(path);
             let opts = SqliteConnectOptions::new()
                 .filename(path)
                 .create_if_missing(true)
@@ -3034,14 +3058,30 @@ async fn connect(target: &DbTarget) -> Result<(Pool, bool), OpenError> {
                 .max_connections(8)
                 .connect_with(opts)
                 .await?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
-            }
+            private_database(path);
             Ok((Pool::Sqlite(pool), existed))
         }
     }
+}
+
+pub fn private_database(path: &std::path::Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let _ = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(path);
+        for suffix in ["", "-wal", "-shm"] {
+            let mut file = path.as_os_str().to_os_string();
+            file.push(suffix);
+            let _ = std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o600));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
 }
 
 fn workflows_ddl(d: Dialect) -> [String; 2] {
@@ -3259,6 +3299,10 @@ async fn serve(spec: &'static AppSpec) -> ExitCode {
         .as_deref()
         .and_then(|f| f.strip_prefix("crash_while_file:"))
         .is_some_and(|path| std::path::Path::new(path).exists());
+    if cfg.fault.as_deref() == Some("hang_on_start") {
+        log("fault injection hang_on_start");
+        std::future::pending::<()>().await;
+    }
     if blocked || cfg.fault.as_deref() == Some("crash_on_start") {
         log("fault injection crash_on_start");
         std::process::abort();

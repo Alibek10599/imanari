@@ -60,6 +60,10 @@ fn rejects_bad_workflows() {
     let cases: Vec<(String, &str)> = vec![
         (CHORES.replace("on = add_chore;", "on = list_chores;"), "E_KIND"),
         (CHORES.replace("on = add_chore;", "on = nope;"), "E_UNRESOLVED"),
+        (
+            CHORES.replace("keep_finished_days = 30;", "keep_finished_days = 0;"),
+            "E_RANGE",
+        ),
         (CHORES.replace("run = remind;", "run = remind_all;"), "E_UNRESOLVED"),
         (
             CHORES.replace("        revision: @event.revision,\n", ""),
@@ -302,6 +306,16 @@ fn a_step_that_crashes_after_commit_is_not_repeated_and_unknown_versions_wait() 
         .execute(&pool)
         .await
         .unwrap();
+        for (id, state) in [("aged-done", "done"), ("aged-failed", "failed")] {
+            sqlx::query(
+                "INSERT INTO \"_nari_workflows\" (\"id\", \"workflow\", \"version\", \"actor\", \"event\", \"step\", \"state\", \"attempts\", \"due_ms\", \"lease_ms\", \"error\", \"created_ms\", \"updated_ms\") VALUES (?1, 'remind_later', 'from-an-older-build', 'x', '{}', 1, ?2, 0, 0, 0, '', 0, 0)",
+            )
+            .bind(id)
+            .bind(state)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
         pool.close().await;
     });
 
@@ -325,6 +339,23 @@ fn a_step_that_crashes_after_commit_is_not_repeated_and_unknown_versions_wait() 
     let w = workflows(port);
     assert_eq!(w["current"]["remind_later"]["failed"], 0);
     assert_eq!(w["running_other_versions"], 1);
+    let kept: Vec<String> = rt.block_on(async {
+        let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", db.display()))
+            .await
+            .unwrap();
+        let ids =
+            sqlx::query_scalar("SELECT \"id\" FROM \"_nari_workflows\" WHERE \"id\" LIKE 'aged-%'")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        pool.close().await;
+        ids
+    });
+    assert_eq!(
+        kept,
+        ["aged-failed"],
+        "only finished instances past keep_finished_days are deleted"
+    );
 }
 
 #[test]
