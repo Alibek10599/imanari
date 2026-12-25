@@ -166,6 +166,29 @@ fn crash_mid_request_restarts_and_preserves_committed_data() {
     let (_, status) = nari_json(&dir, &["status"]);
     assert_eq!(status["state"], "Healthy");
     assert_eq!(status["restarts_in_window"], 1);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut pending = vec![dir.join(".nari")];
+        let mut side_files = 0;
+        while let Some(d) = pending.pop() {
+            for entry in std::fs::read_dir(&d).unwrap().flatten() {
+                let path = entry.path();
+                let name = entry.file_name().to_string_lossy().to_string();
+                if path.is_dir() {
+                    if name != "build" && name != "generated" {
+                        pending.push(path);
+                    }
+                } else if name.ends_with(".db") || name.ends_with("-wal") || name.ends_with("-shm")
+                {
+                    side_files += usize::from(!name.ends_with(".db"));
+                    let mode = entry.metadata().unwrap().permissions().mode();
+                    assert_eq!(mode & 0o077, 0, "{} is readable by others", path.display());
+                }
+            }
+        }
+        assert!(side_files > 0, "no WAL or SHM file was checked");
+    }
     assert!(
         status["detail"].get("owner_token").is_none(),
         "status never exposes the owner token"
@@ -532,4 +555,81 @@ fn remedies_follow_a_failed_restart_and_lead_once_they_have_worked() {
         .find(|c| c["intervention"] == "remedy:clear_poison")
         .unwrap();
     assert_eq!(excluded["excluded"], "use budget exhausted for its window");
+}
+
+#[test]
+fn a_worker_that_never_becomes_ready_is_restarted_within_the_budget() {
+    let dir = project("recovery-hang");
+    let mut dev = Dev::start(
+        &dir,
+        &[
+            ("NARI_PORT", "0"),
+            ("NARI_FAULT", "hang_on_start"),
+            ("NARI_READY_TIMEOUT_MS", "1500"),
+        ],
+        &[],
+    );
+    let l = dev.expect("worker exited unexpectedly", 120);
+    assert!(l.contains("restart 1/3"), "{l}");
+    dev.expect("STOPPED (needs attention): restart budget exhausted", 60);
+    assert_eq!(dev.wait(10), Some(3));
+    let (_, incidents) = nari_json(&dir, &["incidents"]);
+    let all = incidents["incidents"].as_array().unwrap();
+    assert_eq!(all.len(), 4);
+    for i in all {
+        assert_eq!(i["failure_signature"], "backend:exit:readiness_timeout");
+    }
+}
+
+#[test]
+fn a_recovery_still_being_verified_survives_a_supervisor_restart() {
+    fieldwork();
+    let dir = write_project(
+        "recovery-verify",
+        &FIXTURE.replace("window_seconds = 60;", "window_seconds = 3600;"),
+    )
+    .dir;
+    let block = dir.join("block");
+    let fault = format!("crash_while_file:{}", block.display());
+    let env = [("NARI_PORT", "0"), ("NARI_FAULT", fault.as_str())];
+    let by_id = |id: &str| {
+        let (_, incidents) = nari_json(&dir, &["incidents"]);
+        incidents["incidents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["incident_id"] == id)
+            .cloned()
+            .unwrap()
+    };
+
+    std::fs::write(&block, "").unwrap();
+    let mut dev = Dev::start(&dir, &env, &[]);
+    dev.expect("worker exited unexpectedly", 120);
+    std::fs::remove_file(&block).unwrap();
+    dev.ready();
+    let (_, incidents) = nari_json(&dir, &["incidents"]);
+    let first = incidents["incidents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["outcome"] == "recovered_by_restart")
+        .expect("one incident recovered by restart")["incident_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    dev.signal("-TERM");
+    assert_eq!(dev.wait(15), Some(0));
+
+    std::fs::write(&block, "").unwrap();
+    let mut again = Dev::start(&dir, &env, &[]);
+    again.expect("worker exited unexpectedly", 60);
+    std::fs::remove_file(&block).unwrap();
+    again.ready();
+    let earlier = by_id(&first);
+    assert_eq!(earlier["outcome"], "recurred");
+    let later = by_id(earlier["revoked_by"].as_str().expect("a revoking incident"));
+    assert_eq!(later["supersedes"], first.as_str());
+    again.signal("-TERM");
+    assert_eq!(again.wait(15), Some(0));
 }

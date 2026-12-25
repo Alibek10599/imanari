@@ -184,6 +184,8 @@ pub struct Workflow {
     pub on: String,
     pub steps: Vec<Step>,
     pub version: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub keep_finished_days: Option<u32>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
