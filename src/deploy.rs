@@ -269,16 +269,16 @@ fn observe(name: &str, volume: Option<&str>) -> Json {
 }
 
 fn route(proxy: &str, conf: &str) -> Result<(), Fail> {
-    docker_input(
+    docker(
         &[
             "exec",
-            "-i",
             proxy,
             "sh",
             "-c",
-            "cp /etc/nginx/conf.d/default.conf /tmp/nari-prev.conf && cat > /etc/nginx/conf.d/default.conf && if nginx -t 2>/tmp/nari-test; then for i in $(seq 50); do [ -s /run/nginx.pid ] && break; sleep 0.1; done; nginx -s reload; else cp /tmp/nari-prev.conf /etc/nginx/conf.d/default.conf; cat /tmp/nari-test >&2; exit 1; fi",
+            "cp /etc/nginx/conf.d/default.conf /tmp/nari-prev.conf && printf '%s' \"$1\" > /etc/nginx/conf.d/default.conf && if nginx -t 2>/tmp/nari-test; then for i in $(seq 50); do [ -s /run/nginx.pid ] && break; sleep 0.1; done; nginx -s reload; else cp /tmp/nari-prev.conf /etc/nginx/conf.d/default.conf; cat /tmp/nari-test >&2; exit 1; fi",
+            "sh",
+            conf,
         ],
-        conf,
     )
     .map(|_| ())
 }
@@ -1257,6 +1257,9 @@ pub fn release(p: &Project, c: &Compiled, hash: &str) -> Result<Released, Fail> 
         }
         route(&proxy_name, &proxy_conf(&base, &color, port, None))
             .map_err(|(_, _, m)| (m, "before"))?;
+        if std::env::var("NARI_RELEASE_FAULT").is_ok_and(|f| f == "new_color_stops_after_switch") {
+            let _ = docker(&["stop", "-t", "0", &name]);
+        }
         if serves(
             &proxy_name,
             "127.0.0.1",

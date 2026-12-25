@@ -151,6 +151,7 @@ With `mode = oidc` the app has no seeded users or bootstrap link. `/_nari/login`
 | `NARI_BIND` | Trusted operator override of the listen address; deployment images set `0.0.0.0` inside the container |
 | `NARI_FAULT` | Dev and test fault injection: `crash_on_start`, `hang_on_start`, `crash_on_request:<action>`, `crash_before_commit:<action>`, `crash_after_commit:<action>` |
 | `NARI_METRICS_TOKEN` | Enables `GET /_nari/metrics/prometheus` for a scraper that sends `Authorization: Bearer <token>` (at least 32 characters). Unset, the route answers 404 |
+| `NARI_RELEASE_FAULT` | Test fault injection for `nari release`: `new_color_stops_after_switch` |
 | `NARI_READY_TIMEOUT_MS` | How long `nari dev` waits for the backend to report ready before restarting it (100..600000, default 30000) |
 | `NARI_SECRET_<NAME>` | The value of an adapter's `secret = <name>`, sent as a bearer token; required at startup |
 | `NARI_ADAPTER_<NAME>_URL`, `NARI_EGRESS=off` | Local override of an adapter's base URL, and holding all adapter calls (`nari test` always sets it) |

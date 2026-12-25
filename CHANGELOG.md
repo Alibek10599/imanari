@@ -15,6 +15,7 @@ All notable changes to Imanari are documented here. The format follows [Keep a C
 ### Fixed
 
 - SQLite WAL and SHM files of the app and control databases were created with the process umask. They are now private (`0600`) like the main files.
+- `nari release` sent the proxy configuration over `docker exec` standard input, which could arrive truncated on a busy engine and fail the release. It is now passed as an argument.
 - Restarting `nari dev` forgot which recovery was still being verified, so a failure that came straight back was not recorded as `recurred`.
 
 ## [0.6.0] - 2026-12-24
