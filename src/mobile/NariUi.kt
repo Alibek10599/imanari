@@ -79,6 +79,8 @@ class NariList<T>(private val app: NariApp, private val load: suspend (String?) 
         private set
     var loading by mutableStateOf(false)
         private set
+    var stale by mutableStateOf(false)
+        private set
     var problem by mutableStateOf<String?>(null)
     var status by mutableStateOf<String?>(null)
 
@@ -94,6 +96,7 @@ class NariList<T>(private val app: NariApp, private val load: suspend (String?) 
             val page = load(after)
             items = if (after == null) page.items else items + page.items
             next = page.nextCursor
+            stale = page.stale
             problem = null
         } catch (e: NariError) {
             problem = app.explain(e)
@@ -132,6 +135,12 @@ fun NariNotices(app: NariApp, list: NariList<*>) {
     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
         list.problem?.let { Text(it, color = MaterialTheme.colorScheme.error) }
         list.status?.let { Text(it) }
+        if (list.stale) {
+            Text(
+                "No connection. This is the list as it was last loaded on this device.",
+                color = MaterialTheme.colorScheme.tertiary,
+            )
+        }
         app.notice?.let { Text(it, color = MaterialTheme.colorScheme.tertiary) }
         if (app.waiting > 0) {
             Row {

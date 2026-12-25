@@ -200,7 +200,7 @@ Implemented:
 - Rust and web generation with SQLite or PostgreSQL persistence, and additive schema migrations on startup.
 - Local development identity and OpenID Connect sign-in, with CSRF, Origin and Host checks, idempotency receipts, and revision checks.
 - Request telemetry, and Docker deployments from reviewed plans with blue-green releases and evidence-gated canaries.
-- Mobile clients: generated Swift (SwiftUI) and Kotlin (Compose) libraries, frozen contract versions with a checked range of supported clients, per-action offline queues, and sign-in through the system browser.
+- Mobile clients: generated Swift (SwiftUI) and Kotlin (Compose) libraries, frozen contract versions with a checked range of supported clients, per-action offline queues, per-list offline copies, and sign-in through the system browser.
 - Supervisor with persisted budgets and reconciliation, incident records, and declared remedies ranked by what resolved the same failure before.
 - Context bundles, behavior diff, and stale-patch rejection.
 - The isolated repair pipeline with explicit apply or a narrowly scoped automatic release, and the benchmark harness.
@@ -208,7 +208,7 @@ Implemented:
 Unsupported so far, each rejected with a diagnostic:
 
 - Identity providers other than OpenID Connect, and migrations that remove, rename or retype stored data.
-- Generated mobile app shells (signing, icons, store packaging), offline reads, and merging offline changes.
+- Generated mobile app shells (signing, icons, store packaging), a synchronized offline database (lists keep only their last loaded page), and merging offline changes.
 - Inbound webhooks, reading adapter responses, extensions with crate dependencies, and access policy expressions.
 - Public or anonymous access, list filters, and floats or other types beyond Text, Bool, UUID and Int.
 - Division and text operators other than equality.

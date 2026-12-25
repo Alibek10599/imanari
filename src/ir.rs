@@ -577,6 +577,15 @@ pub struct Mobile {
     pub contract_version: u32,
     pub min_client_version: u32,
     pub offline: Vec<Offline>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub cache: Vec<Cache>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Cache {
+    pub id: String,
+    pub action: String,
+    pub max_age_seconds: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]

@@ -94,6 +94,7 @@ public struct NariConfig: Sendable {
     public let identity: String
     public let scheme: String
     public let offline: [String: OfflinePolicy]
+    public let cache: [String: Int]
 
     public init(
         baseURL: URL,
@@ -101,7 +102,8 @@ public struct NariConfig: Sendable {
         contractVersion: Int,
         identity: String,
         scheme: String,
-        offline: [String: OfflinePolicy]
+        offline: [String: OfflinePolicy],
+        cache: [String: Int] = [:]
     ) {
         self.baseURL = baseURL
         self.app = app
@@ -109,6 +111,7 @@ public struct NariConfig: Sendable {
         self.identity = identity
         self.scheme = scheme
         self.offline = offline
+        self.cache = cache
     }
 }
 
@@ -153,6 +156,11 @@ public enum Sent<T: Sendable>: Sendable {
 public struct Page<T: Decodable & Sendable>: Decodable, Sendable {
     public let items: [T]
     public let next_cursor: String?
+    public var stale = false
+
+    private enum CodingKeys: String, CodingKey {
+        case items, next_cursor
+    }
 }
 
 private struct Envelope<T: Decodable>: Decodable {
@@ -191,6 +199,13 @@ public actor NariClient {
     private var queue: [QueuedCall]
     private var retryKeys: [String: String] = [:]
     private var flushing = false
+
+    private struct CachedPage: Codable {
+        var user: String
+        var input: Data
+        var response: Data
+        var at: Date
+    }
 
     private struct Stored: Codable {
         var cookie: String
@@ -302,6 +317,37 @@ public actor NariClient {
 
     public func query<O: Decodable>(_ action: String, _ body: Data) async throws -> O {
         try await perform(action, body, key: nil)
+    }
+
+    public func page<T: Decodable & Sendable>(_ action: String, _ body: Data) async throws -> Page<T> {
+        guard let maxAge = config.cache[action] else { return try await query(action, body) }
+        let slot = "cache-" + action
+        do {
+            let (data, h) = try await request("POST", "/api/actions/" + action, body: body, key: nil)
+            let fresh: Page<T>
+            do {
+                fresh = try decode(data, h)
+            } catch let e as NariError {
+                if e.needsSignIn { remember(nil) }
+                throw e
+            }
+            if let user = session?.user.id {
+                let saved = CachedPage(user: user, input: body, response: data, at: Date())
+                store.write(slot, try? JSONEncoder().encode(saved))
+            }
+            return fresh
+        } catch let e as NariError {
+            guard e.isOffline,
+                let user = session?.user.id,
+                let saved = store.read(slot).flatMap({ try? JSONDecoder().decode(CachedPage.self, from: $0) }),
+                saved.user == user,
+                saved.input == body,
+                Date().timeIntervalSince(saved.at) <= Double(maxAge),
+                var kept = (try? JSONDecoder().decode(Envelope<Page<T>>.self, from: saved.response))?.data
+            else { throw e }
+            kept.stale = true
+            return kept
+        }
     }
 
     private func attempt<O: Decodable>(_ action: String, _ body: Data) async throws -> (O?, String, NariError?) {
@@ -446,6 +492,9 @@ public actor NariClient {
     public func signOut() async {
         if session != nil {
             _ = try? await request("POST", "/_nari/logout", body: Data("{}".utf8))
+        }
+        for action in config.cache.keys {
+            store.write("cache-" + action, nil)
         }
         remember(nil)
     }

@@ -336,3 +336,17 @@ Telemetry (D17) could only be read with the owner token, which a deployment gene
 - **Still in memory.** Counters restart with the process and are per instance. A scraper keeps the history; during a release it sees whichever color the proxy routes to.
 
 Acceptance impact: none for 0.1. `tests/runtime.rs` covers the token rules, the output and that it carries no payloads or identities.
+
+## D36 Offline reads: the last loaded page, only where the source says so
+
+A generated list was empty without a connection, even right after it had been loaded.
+
+A `cache ACTION { max_age_seconds; }` block inside `mobile` opts one list action in. The client stores the last successful response for that action, together with the request that produced it and the user who made it. When a later identical request fails because there is no connection, it returns the stored page with `stale` set, for at most `max_age_seconds`. The generated views say that the list may be out of date.
+
+- **Explicit, like offline writes (D31).** Showing old data as if it were current is a decision about the data, so it is stated per list.
+- **One page, one request.** Only the response to the same input is served. There is no local database, no paging through stored data, and queued changes are not applied to the copy.
+- **Only when offline.** A refusal from the backend (signed out, client too old, server error) is shown as it is, never hidden behind old data.
+- **Bound to the user.** A copy is never shown to another user, and signing out deletes it. It is stored unencrypted in the app's private storage, like the offline queue.
+- **Not part of the contract.** The policy changes what a client keeps, not what the API answers.
+
+Acceptance impact: none for 0.1. The client scenarios in `tests/mobile/` cover a list with no copy, a served copy, a different request and sign-out; `tests/language.rs` covers the policy checks.

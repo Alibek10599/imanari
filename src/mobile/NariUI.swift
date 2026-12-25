@@ -69,6 +69,7 @@ public final class NariList<Item: Identifiable & Decodable & Sendable>: Observab
     @Published public private(set) var items: [Item] = []
     @Published public private(set) var next: String?
     @Published public private(set) var loading = false
+    @Published public private(set) var stale = false
     @Published public var problem: String?
     @Published public var status: String?
     private let app: NariApp
@@ -94,6 +95,7 @@ public final class NariList<Item: Identifiable & Decodable & Sendable>: Observab
             let page = try await load(after)
             items = after == nil ? page.items : items + page.items
             next = page.next_cursor
+            stale = page.stale
             problem = nil
         } catch {
             problem = await app.explain(error)
@@ -140,6 +142,9 @@ public struct NariNotices<Item: Identifiable & Decodable & Sendable>: View {
         }
         if let status = list.status {
             Text(status).foregroundColor(.secondary)
+        }
+        if list.stale {
+            Text("No connection. This is the list as it was last loaded on this device.").foregroundColor(.orange)
         }
         if let notice = app.notice {
             Text(notice).foregroundColor(.orange)
