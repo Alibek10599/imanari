@@ -2782,9 +2782,48 @@ impl<'a> Checker<'a> {
             b.span,
             &b.entries,
             &["contract_version", "min_client_version"],
-            &["offline"],
+            &["offline", "cache"],
             false,
         );
+        let mut cache: Vec<Cache> = Vec::new();
+        let mut cache_ok = true;
+        for o in s.blocks("cache") {
+            let name = &o.name.name;
+            let oid = self.id(&["mobile", &b.name.name, "cache", name]);
+            let os = self.scope(
+                oid.clone(),
+                o.span,
+                &o.entries,
+                &["max_age_seconds"],
+                &[],
+                false,
+            );
+            let problem = match actions.iter().find(|a| &a.name == name) {
+                None => Some(("E_UNRESOLVED", format!("unknown action '{name}'"))),
+                Some(a) if a.kind != ActionKind::List => Some((
+                    "E_KIND",
+                    format!("'{name}' changes data; only list actions can be cached"),
+                )),
+                Some(_) if cache.iter().any(|x| &x.action == name) => Some((
+                    "E_DUPLICATE",
+                    format!("action '{name}' already has a cache policy"),
+                )),
+                Some(_) => None,
+            };
+            if let Some((code, message)) = problem {
+                self.err(code, message, o.name.span, &oid);
+                cache_ok = false;
+            }
+            match self.int(&os, "max_age_seconds", 60, 2_592_000) {
+                Some(max_age) => cache.push(Cache {
+                    id: oid,
+                    action: name.clone(),
+                    max_age_seconds: max_age as u32,
+                }),
+                None => cache_ok = false,
+            }
+        }
+        cache.sort_by(|a, b| a.action.cmp(&b.action));
         let mut offline: Vec<Offline> = Vec::new();
         let mut ok = true;
         for o in s.blocks("offline") {
@@ -2864,6 +2903,7 @@ impl<'a> Checker<'a> {
             contract_version: version? as u32,
             min_client_version: oldest? as u32,
             offline: ok.then_some(offline)?,
+            cache: cache_ok.then_some(cache)?,
         })
     }
 
@@ -3326,6 +3366,13 @@ pub fn build_graph(app: &App) -> Graph {
             edge(&m.id, "contains", &o.id);
             if let Some(a) = app.action(&o.action) {
                 edge(&o.id, "queues", &a.id);
+            }
+        }
+        for c in &m.cache {
+            node(&c.id, "cache");
+            edge(&m.id, "contains", &c.id);
+            if let Some(a) = app.action(&c.action) {
+                edge(&c.id, "caches", &a.id);
             }
         }
     }

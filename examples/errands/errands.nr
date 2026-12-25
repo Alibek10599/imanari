@@ -168,5 +168,9 @@ app errands {
       max_age_seconds = 86400;
       on_conflict = discard;
     }
+
+    cache list_errands {
+      max_age_seconds = 86400;
+    }
   }
 }

@@ -420,7 +420,7 @@ pub fn extract(
                 && !included.iter().any(|i| n.id.starts_with(&format!("{i}/")))
                 && !n.id.starts_with(&format!("{target}/"))
         })
-        .filter(|n| matches!(n.kind.as_str(), "action" | "entity" | "screen" | "identity" | "recovery" | "repair" | "runtime" | "canary" | "remedy" | "mobile" | "offline"))
+        .filter(|n| matches!(n.kind.as_str(), "action" | "entity" | "screen" | "identity" | "recovery" | "repair" | "runtime" | "canary" | "remedy" | "mobile" | "offline" | "cache"))
         .map(|n| json!({ "id": n.id, "kind": n.kind, "reason": "not a direct dependency, consumer, or applicable policy", "expand": format!("nari context {}", n.id) }))
         .collect();
     omitted.extend(omitted_optional);

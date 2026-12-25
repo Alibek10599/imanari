@@ -735,7 +735,15 @@ By default an action needs a connection, and the view says so when there is none
 | A change waited longer than `max_age_seconds` | It is dropped unsent |
 | The backend is down or busy, or wants a new sign-in | Stored changes are kept and sent later |
 
-Lists always need a connection; nothing is shown from a cache.
+A list needs a connection too, unless you give it a `cache` block:
+
+```nari
+cache list_errands {
+  max_age_seconds = 86400;
+}
+```
+
+The device then keeps the last page it loaded for that list. With no connection, the same request shows that copy for up to `max_age_seconds`, with a note that it may be out of date. A page the device never loaded is not available, the copy belongs to the user who loaded it, and signing out deletes it.
 
 ## Ownership
 

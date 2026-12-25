@@ -76,6 +76,7 @@ data class NariConfig(
     val identity: String,
     val scheme: String,
     val offline: Map<String, OfflinePolicy>,
+    val cache: Map<String, Long> = emptyMap(),
 )
 
 data class NariUser(val id: String, val label: String)
@@ -105,12 +106,12 @@ sealed class Sent<out T> {
     }
 }
 
-data class Page<T>(val items: List<T>, val nextCursor: String?)
+data class Page<T>(val items: List<T>, val nextCursor: String?, val stale: Boolean = false)
 
-fun <T> nariPage(data: JSONObject, item: (JSONObject) -> T): Page<T> {
+fun <T> nariPage(data: JSONObject, stale: Boolean = false, item: (JSONObject) -> T): Page<T> {
     val array = data.getJSONArray("items")
     val items = (0 until array.length()).map { item(array.getJSONObject(it)) }
-    return Page(items, if (data.isNull("next_cursor")) null else data.getString("next_cursor"))
+    return Page(items, if (data.isNull("next_cursor")) null else data.getString("next_cursor"), stale)
 }
 
 class NariClient(
@@ -261,6 +262,34 @@ class NariClient(
         perform(action, input.toString(), null)
     }
 
+    suspend fun queryCached(action: String, input: JSONObject): Pair<JSONObject, Boolean> = lock.withLock {
+        val body = input.toString()
+        val maxAge = config.cache[action] ?: return@withLock Pair(perform(action, body, null), false)
+        val slot = "cache-$action"
+        try {
+            val data = perform(action, body, null)
+            val owner = user
+            if (owner != null) {
+                store.write(
+                    slot,
+                    JSONObject().put("user", owner.id).put("input", body).put("data", data).put("at_ms", now()).toString(),
+                )
+            }
+            Pair(data, false)
+        } catch (e: NariError) {
+            val saved = try {
+                store.read(slot)?.let { JSONObject(it) }
+            } catch (broken: JSONException) {
+                null
+            }
+            val fits = e.isOffline && saved != null && saved.optString("user") == user?.id &&
+                saved.optString("input") == body && now() - saved.optLong("at_ms") <= maxAge * 1000
+            val data = saved?.optJSONObject("data")
+            if (!fits || data == null) throw e
+            Pair(data, true)
+        }
+    }
+
     private suspend fun attempt(action: String, body: String): Pair<String, Result<JSONObject>> {
         val slot = action + "\u0000" + body
         val key = retryKeys.getOrPut(slot) { UUID.randomUUID().toString() }
@@ -383,6 +412,7 @@ class NariClient(
                 remember(null, "", null)
             }
         }
+        for (action in config.cache.keys) store.write("cache-$action", null)
         remember(null, "", null)
     }
 }

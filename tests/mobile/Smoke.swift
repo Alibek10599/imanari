@@ -67,6 +67,14 @@ check(after.items.first { $0.id == first.id }?.done == true, "the queued update 
 check(after.items.contains { $0.title == "Made offline" }, "the queued insert was not applied")
 
 let stale = ErrandsApi(baseURL: dead, store: store)
+let kept = try await stale.listErrands()
+check(kept.stale && kept.items.count == 2 && !after.stale, "the last loaded list was not served offline")
+do {
+    _ = try await stale.listErrands(limit: 1)
+    fail("a list that was never loaded was served from the cache")
+} catch let e as NariError {
+    check(e.isOffline, "expected a network error, got \(e.code)")
+}
 check(try await stale.finish(id: first.id, revision: 1).isQueued, "a stale update was not queued")
 let reloaded = ErrandsApi(baseURL: live, store: store)
 let dropped = await reloaded.client.flush()
@@ -102,4 +110,5 @@ check(refused.sent == 0 && refused.expired.count == 1 && refused.remaining == 0,
 
 await reloaded.client.signOut()
 check(await reloaded.client.user == nil, "sign-out kept the session")
+check(store.read("cache-list_errands") == nil, "sign-out kept the cached list")
 print("SMOKE OK")

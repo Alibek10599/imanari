@@ -63,6 +63,9 @@ class SmokeTest {
         assertTrue(after.items.any { it.title == "Made offline" })
 
         val stale = ErrandsApi(dead, store)
+        val kept = stale.listErrands()
+        assertTrue(kept.stale && kept.items.size == 2 && !after.stale)
+        assertTrue(refused { stale.listErrands(limit = 1) }.isOffline)
         assertTrue(stale.finish(id = first.id, revision = 1).isQueued)
         val reloaded = ErrandsApi(live, store)
         val dropped = reloaded.client.flush()
@@ -87,5 +90,6 @@ class SmokeTest {
 
         reloaded.client.signOut()
         assertNull(reloaded.client.user)
+        assertNull(store.read("cache-list_errands"))
     }
 }

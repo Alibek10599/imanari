@@ -263,20 +263,34 @@ fn swift_api(app: &App, n: &Names, source_sha256: &str) -> String {
             )
         })
         .collect();
+    let cached: Vec<String> = app
+        .mobile
+        .iter()
+        .flat_map(|m| &m.cache)
+        .map(|c| format!("{}: {}", text(&c.action, false), c.max_age_seconds))
+        .collect();
+    let map = |entries: &[String]| {
+        if entries.is_empty() {
+            ":".to_string()
+        } else {
+            entries.join(", ")
+        }
+    };
     o.push_str(&format!(
-        "                app: {},\n                contractVersion: {},\n                identity: {},\n                scheme: {},\n                offline: [{}]\n            ),\n            store: store\n        )\n    }}\n",
+        "                app: {},\n                contractVersion: {},\n                identity: {},\n                scheme: {},\n                offline: [{}],\n                cache: [{}]\n            ),\n            store: store\n        )\n    }}\n",
         text(&app.name, false),
         n.version,
         text(&app.identity.mode, false),
         text(&n.scheme, false),
-        if policies.is_empty() { ":".to_string() } else { policies.join(", ") }
+        map(&policies),
+        map(&cached)
     ));
     for a in &app.actions {
         let name = escaped(&camel(&a.name), s);
         let action = text(&a.name, false);
         if a.kind == ActionKind::List {
             o.push_str(&format!(
-                "\n    public func {name}(after: String? = nil, limit: Int? = nil) async throws -> Page<{}Record> {{\n        var input: [String: Any] = [:]\n        if let after {{ input[\"after\"] = after }}\n        if let limit {{ input[\"limit\"] = limit }}\n        return try await self.client.query({action}, NariClient.encode(input))\n    }}\n",
+                "\n    public func {name}(after: String? = nil, limit: Int? = nil) async throws -> Page<{}Record> {{\n        var input: [String: Any] = [:]\n        if let after {{ input[\"after\"] = after }}\n        if let limit {{ input[\"limit\"] = limit }}\n        return try await self.client.page({action}, NariClient.encode(input))\n    }}\n",
                 a.entity
             ));
             continue;
@@ -517,19 +531,25 @@ fn kotlin_api(app: &App, n: &Names, source_sha256: &str) -> String {
         })
         .collect();
     o.push_str(&format!(
-        "class {}Api(baseUrl: String, store: NariStore) {{\n    val client = NariClient(\n        NariConfig(\n            baseUrl = baseUrl,\n            app = {},\n            contractVersion = CONTRACT_VERSION,\n            identity = {},\n            scheme = {},\n            offline = mapOf({}),\n        ),\n        store,\n    )\n",
+        "class {}Api(baseUrl: String, store: NariStore) {{\n    val client = NariClient(\n        NariConfig(\n            baseUrl = baseUrl,\n            app = {},\n            contractVersion = CONTRACT_VERSION,\n            identity = {},\n            scheme = {},\n            offline = mapOf({}),\n            cache = mapOf({}),\n        ),\n        store,\n    )\n",
         n.app,
         text(&app.name, true),
         text(&app.identity.mode, true),
         text(&n.scheme, true),
-        policies.join(", ")
+        policies.join(", "),
+        app.mobile
+            .iter()
+            .flat_map(|m| &m.cache)
+            .map(|c| format!("{} to {}L", text(&c.action, true), c.max_age_seconds))
+            .collect::<Vec<_>>()
+            .join(", ")
     ));
     for a in &app.actions {
         let name = escaped(&camel(&a.name), k);
         let action = text(&a.name, true);
         if a.kind == ActionKind::List {
             o.push_str(&format!(
-                "\n    suspend fun {name}(after: String? = null, limit: Int? = null): Page<{0}Record> {{\n        val input = JSONObject()\n        if (after != null) input.put(\"after\", after)\n        if (limit != null) input.put(\"limit\", limit)\n        return nariPage(this.client.query({action}, input)) {{ {0}Record.from(it) }}\n    }}\n",
+                "\n    suspend fun {name}(after: String? = null, limit: Int? = null): Page<{0}Record> {{\n        val input = JSONObject()\n        if (after != null) input.put(\"after\", after)\n        if (limit != null) input.put(\"limit\", limit)\n        val (data, stale) = this.client.queryCached({action}, input)\n        return nariPage(data, stale) {{ {0}Record.from(it) }}\n    }}\n",
                 a.entity
             ));
             continue;

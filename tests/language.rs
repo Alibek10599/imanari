@@ -1006,6 +1006,8 @@ fn with_mobile(targets: &str, block: &str) -> String {
 const OFFLINE: &str =
     "offline complete_task { max_queued = 20; max_age_seconds = 3600; on_conflict = discard; }";
 
+const CACHE: &str = "cache list_tasks { max_age_seconds = 600; }";
+
 fn mobile(body: &str) -> String {
     format!("  mobile clients {{ contract_version = 2; min_client_version = 1; {body} }}")
 }
@@ -1047,7 +1049,59 @@ fn mobile_clients_are_versioned_explicit_about_offline_and_outside_repair_scope(
         "Text"
     );
 
+    let (cached, _) = compile(
+        &with_mobile("web, ios, android", &mobile(&format!("{OFFLINE} {CACHE}"))),
+        FILE,
+    )
+    .unwrap();
+    let kept = &cached.app.mobile.as_ref().unwrap().cache;
+    assert_eq!(
+        (kept[0].action.as_str(), kept[0].max_age_seconds),
+        ("list_tasks", 600)
+    );
+    assert!(
+        cached.graph.edges.iter().any(|e| {
+            e.from == "fieldwork/mobile/clients/cache/list_tasks" && e.role == "caches"
+        })
+    );
+    assert_ne!(
+        imanari::pipeline::policy_hash(&base),
+        imanari::pipeline::policy_hash(&cached)
+    );
+    assert_eq!(
+        imanari::contract::of(&cached.app),
+        contract,
+        "a cache policy is not part of the API contract"
+    );
+    let generated = imanari::mobile::files(&cached.app, &cached.source_sha256);
+    assert!(
+        generated["ios/Sources/FieldworkClient/Api.swift"].contains("cache: [\"list_tasks\": 600]")
+    );
+    assert!(
+        generated["android/src/main/kotlin/nari/fieldwork/Api.kt"]
+            .contains("cache = mapOf(\"list_tasks\" to 600L)")
+    );
+
     let cases = [
+        (
+            with_mobile(
+                "web, ios",
+                &mobile(&CACHE.replace("list_tasks", "complete_task")),
+            ),
+            "E_KIND",
+        ),
+        (
+            with_mobile("web, ios", &mobile(&CACHE.replace("list_tasks", "nope"))),
+            "E_UNRESOLVED",
+        ),
+        (
+            with_mobile("web, ios", &mobile(&format!("{CACHE} {CACHE}"))),
+            "E_DUPLICATE",
+        ),
+        (
+            with_mobile("web, ios", &mobile(&CACHE.replace("600", "5"))),
+            "E_RANGE",
+        ),
         (with_mobile("web, ios", ""), "E_MISSING_BLOCK"),
         (with_mobile("web", &mobile("")), "E_VALUE"),
         (with_mobile("ios", &mobile("")), "E_VALUE"),
