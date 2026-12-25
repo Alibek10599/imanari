@@ -22,6 +22,7 @@ pub struct PlanOptions {
     pub production: bool,
     pub public_url: Option<String>,
     pub oidc_secret_env: Option<String>,
+    pub metrics_token_env: Option<String>,
     pub publish_address: Option<std::net::IpAddr>,
 }
 
@@ -721,10 +722,13 @@ pub fn plan(p: &Project, c: &Compiled, o: &PlanOptions) -> Result<Json, Fail> {
             "preview plans publish on loopback only; use --production to publish elsewhere".into(),
         ));
     }
-    if let Some(v) = &o.oidc_secret_env
-        && !valid_env_name(v)
+    for v in [&o.oidc_secret_env, &o.metrics_token_env]
+        .into_iter()
+        .flatten()
     {
-        return Err(usage(format!("invalid environment variable name '{v}'")));
+        if !valid_env_name(v) {
+            return Err(usage(format!("invalid environment variable name '{v}'")));
+        }
     }
     let name = o
         .name
@@ -855,6 +859,9 @@ pub fn plan(p: &Project, c: &Compiled, o: &PlanOptions) -> Result<Json, Fail> {
     }
     if let Some(var) = &o.oidc_secret_env {
         secrets["NARI_OIDC_CLIENT_SECRET"] = json!(format!("env:{var}"));
+    }
+    if let Some(var) = &o.metrics_token_env {
+        secrets["NARI_METRICS_TOKEN"] = json!(format!("env:{var}"));
     }
     for var in c.app.adapters.iter().filter_map(|a| a.secret.as_ref()) {
         secrets[var] = json!(format!("env:{var}"));

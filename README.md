@@ -67,7 +67,7 @@ The first `nari build` compiles Axum, SQLx and Tokio in release mode, which take
 | `nari repair ID --proposer fixture\|file:PATH` | Run the isolated repair pipeline; never releases |
 | `nari apply-repair ID --candidate HASH` | Explicit local apply after rechecking hashes and protected tests. With `automatic_release = true`, `nari repair` does this itself for a one-action fix, once per failure signature |
 | `nari bench [--quick]` | Benchmark report in `.nari/bench/report.json` |
-| `nari plan [--name N] [--port P] [--database-url-env VAR]` | Build the app's Docker image and write a reviewable plan to `.nari/deploy/plans/<hash>.json` |
+| `nari plan [--name N] [--port P] [--database-url-env VAR] [--metrics-token-env VAR]` | Build the app's Docker image and write a reviewable plan to `.nari/deploy/plans/<hash>.json` |
 | `nari release HASH` | Apply exactly that plan after hash, source, artifact and drift checks, then wait for readiness |
 | `nari contract freeze` / `nari contract show` | Freeze the API contract into `contracts/<version>.json`, or print it |
 
@@ -150,6 +150,7 @@ With `mode = oidc` the app has no seeded users or bootstrap link. `/_nari/login`
 | `NARI_PUBLIC_URL`, `NARI_OIDC_CLIENT_SECRET` | For `mode = oidc`: the URL browsers use to reach the app, and the client secret if the provider issued one |
 | `NARI_BIND` | Trusted operator override of the listen address; deployment images set `0.0.0.0` inside the container |
 | `NARI_FAULT` | Dev and test fault injection: `crash_on_start`, `hang_on_start`, `crash_on_request:<action>`, `crash_before_commit:<action>`, `crash_after_commit:<action>` |
+| `NARI_METRICS_TOKEN` | Enables `GET /_nari/metrics/prometheus` for a scraper that sends `Authorization: Bearer <token>` (at least 32 characters). Unset, the route answers 404 |
 | `NARI_READY_TIMEOUT_MS` | How long `nari dev` waits for the backend to report ready before restarting it (100..600000, default 30000) |
 | `NARI_SECRET_<NAME>` | The value of an adapter's `secret = <name>`, sent as a bearer token; required at startup |
 | `NARI_ADAPTER_<NAME>_URL`, `NARI_EGRESS=off` | Local override of an adapter's base URL, and holding all adapter calls (`nari test` always sets it) |

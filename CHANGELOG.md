@@ -9,6 +9,7 @@ All notable changes to Imanari are documented here. The format follows [Keep a C
 - `keep_finished_days` on a workflow deletes successfully finished instances after that many days. Failed instances are kept (D33).
 - Incidents are linked: a new incident names the previous one with the same failure signature in `supersedes`, and an incident whose recovery did not hold gets `revoked_by`.
 - `NARI_READY_TIMEOUT_MS` for `nari dev`, and the `hang_on_start` fault.
+- Metrics export: `GET /_nari/metrics/prometheus` serves request counts, latency histograms, workflow and adapter counters in the Prometheus text format to a scraper holding `NARI_METRICS_TOKEN`. `nari plan --metrics-token-env VAR` passes the token to a deployment (D35).
 
 ### Fixed
 
