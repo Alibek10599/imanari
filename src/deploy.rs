@@ -314,6 +314,21 @@ fn serves(proxy: &str, host: &str, port: u64, expected: &str, wait: Duration) ->
     }
 }
 
+fn serves_another(proxy: &str, port: u64, rejected: &str, wait: Duration) -> bool {
+    let deadline = Instant::now() + wait;
+    loop {
+        if probe(proxy, "127.0.0.1", port)
+            .is_some_and(|h| h["source_sha256"].is_string() && h["source_sha256"] != rejected)
+        {
+            return true;
+        }
+        if Instant::now() > deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
 fn metrics(proxy: &str, host: &str, port: u64, token: &str) -> Option<Json> {
     let script = format!(
         "read -r t; wget -q -O - -T 5 --header 'Host: 127.0.0.1:{port}' --header \"X-Nari-Owner: $t\" http://{host}:{port}/_nari/metrics"
@@ -1293,7 +1308,13 @@ pub fn release(p: &Project, c: &Compiled, hash: &str) -> Result<Released, Fail> 
                 }
                 ("before", Some(_)) => "aborted",
                 ("after", Some(old))
-                    if route(&proxy_name, &proxy_conf(&base, old, port, None)).is_ok() =>
+                    if route(&proxy_name, &proxy_conf(&base, old, port, None)).is_ok()
+                        && serves_another(
+                            &proxy_name,
+                            port,
+                            &expected,
+                            Duration::from_secs(15),
+                        ) =>
                 {
                     "rolled_back"
                 }
