@@ -300,6 +300,30 @@ fn docker_blue_green_releases_switch_without_dropping_requests() {
     assert_eq!(kept[0]["title"], "deployed");
     assert_eq!(kept[0]["notes"], "from v2");
 
+    let v3 = v2.replace("title = \"My tasks\";", "title = \"Tasks\";");
+    std::fs::write(&src, &v3).unwrap();
+    let (exit, v) = nari(&dir, &plan_args, &[]);
+    assert_eq!(exit, Some(0), "{v}");
+    let h_back = v["plan_sha256"].as_str().unwrap().to_string();
+    let r = nari(
+        &dir,
+        &["release", &h_back],
+        &[("NARI_RELEASE_FAULT", "new_color_stops_after_switch")],
+    );
+    assert_eq!(failure(&r), (Some(3), "E_RELEASE_FAILED"));
+    assert_eq!(last_release(&dir)["outcome"], "rolled_back");
+    assert_eq!(
+        containers(&name),
+        [format!("{name}-green"), format!("{name}-proxy")],
+        "the color that stopped answering is removed and the old one stays"
+    );
+    assert_eq!(
+        items(port, &a).len(),
+        1,
+        "the proxy routes to the old color again"
+    );
+    std::fs::write(&src, &v2).unwrap();
+
     std::fs::write(&src, FIXTURE).unwrap();
     let (exit, v) = nari(&dir, &plan_args, &[]);
     assert_eq!(exit, Some(0), "{v}");
