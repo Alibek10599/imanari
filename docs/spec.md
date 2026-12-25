@@ -1,6 +1,6 @@
 # Imanari: system language and adaptive runtime
 
-Version: 0.1-draft. Date: 2026-12-24. Status: draft specification. 0.1, the production-web release (tool version 0.3), the extended language (tool version 0.4), adaptive operations (tool version 0.5) and mobile clients (tool version 0.6) are implemented in this repository as a developer preview.
+Version: 0.1-draft. Date: 2026-12-25. Status: draft specification. 0.1, the production-web release (tool version 0.3), the extended language (tool version 0.4), adaptive operations (tool version 0.5) , mobile clients (tool version 0.6) and the hardening that followed (tool version 0.7) are implemented in this repository as a developer preview.
 
 ## 1. Product contract
 

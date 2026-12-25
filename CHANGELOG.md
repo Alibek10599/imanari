@@ -4,6 +4,8 @@ All notable changes to Imanari are documented here. The format follows [Keep a C
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-25
+
 ### Added
 
 - `keep_finished_days` on a workflow deletes successfully finished instances after that many days. Failed instances are kept (D33).
@@ -110,7 +112,8 @@ All notable changes to Imanari are documented here. The format follows [Keep a C
 - Prebuilt `frame` binaries for macOS (Apple silicon) and Linux (x86_64 and arm64). The CLI bundles `frame-runtime`, so generated apps do not need a source checkout.
 - CLI commands: `init`, `fmt`, `check`, `build`, `dev`, `test`, `context`, `diff`, `status`, `incidents`, `repair`, `apply-repair` and `bench`. `plan` and `release` fail as unsupported.
 
-[Unreleased]: https://github.com/Alibek10599/imanari/compare/v0.6.0...HEAD
+[Unreleased]: https://github.com/Alibek10599/imanari/compare/v0.7.0...HEAD
+[0.7.0]: https://github.com/Alibek10599/imanari/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/Alibek10599/imanari/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/Alibek10599/imanari/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/Alibek10599/imanari/compare/v0.3.0...v0.4.0
